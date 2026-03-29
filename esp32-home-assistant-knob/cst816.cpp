@@ -9,6 +9,7 @@ constexpr uint8_t kTouchAddr = 0x15;
 constexpr int kTouchSda = 11;
 constexpr int kTouchScl = 12;
 
+// Writes one configuration byte to the CST816 touch controller.
 bool writeRegister(uint8_t reg, uint8_t value)
 {
     Wire.beginTransmission(kTouchAddr);
@@ -17,6 +18,7 @@ bool writeRegister(uint8_t reg, uint8_t value)
     return Wire.endTransmission() == 0;
 }
 
+// Reads a contiguous register block from the CST816 touch controller.
 bool readRegisters(uint8_t reg, uint8_t *data, size_t len)
 {
     Wire.beginTransmission(kTouchAddr);
@@ -38,6 +40,7 @@ bool readRegisters(uint8_t reg, uint8_t *data, size_t len)
 
 }  // namespace
 
+// Initializes the CST816 touch controller on its dedicated I2C pins.
 void touch_init()
 {
     Wire.begin(kTouchSda, kTouchScl);
@@ -45,6 +48,7 @@ void touch_init()
     writeRegister(0x00, 0x00);
 }
 
+// Returns the current touch point when a finger is present on the panel.
 bool touch_get(uint16_t *x, uint16_t *y)
 {
     uint8_t data[7] = {0};

@@ -48,7 +48,9 @@ esp_lcd_panel_io_handle_t gPanelIoHandle = nullptr;
 PsramCanvas16 *gCanvas = nullptr;
 SemaphoreHandle_t gFlushDone = nullptr;
 bool gDisplayReady = false;
+uint8_t gBacklightPercent = 100;
 
+// Signals that the panel DMA transfer has completed so the next frame can start.
 bool onColorTransferDone(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *user_ctx)
 {
     BaseType_t highTaskWoken = pdFALSE;
@@ -59,6 +61,7 @@ bool onColorTransferDone(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_
     return highTaskWoken == pdTRUE;
 }
 
+// Flushes the full PSRAM canvas to the panel and waits for the transfer to finish.
 bool flushCanvas()
 {
     if (!gDisplayReady || gCanvas == nullptr || gFlushDone == nullptr) {
@@ -78,6 +81,7 @@ bool flushCanvas()
 
 }  // namespace
 
+// Initializes the SH8601 panel, QSPI bus, framebuffer, and backlight PWM.
 bool knob_display_begin()
 {
     if (gDisplayReady) {
@@ -161,17 +165,29 @@ bool knob_display_begin()
     return true;
 }
 
+// Returns true once the panel and framebuffer are ready for drawing.
 bool knob_display_ready()
 {
     return gDisplayReady;
 }
 
+// Returns the shared off-screen canvas used by the render task.
 Adafruit_GFX &knob_display_canvas()
 {
     return *gCanvas;
 }
 
+// Flushes the current off-screen canvas contents to the physical panel.
 void knob_display_flush()
 {
     (void)flushCanvas();
+}
+
+// Converts a percentage into PWM duty and updates the display backlight.
+void knob_display_set_backlight_percent(uint8_t percent)
+{
+    gBacklightPercent = percent;
+    const uint8_t clamped = static_cast<uint8_t>(constrain(percent, 0, 100));
+    const uint16_t duty = static_cast<uint16_t>((static_cast<uint32_t>(clamped) * LCD_PWM_MODE_255 + 50) / 100);
+    setUpdutySubdivide(duty);
 }

@@ -51,6 +51,8 @@ HARgbColor ha_client_area_rgb_color();
 
 bool ha_client_has_temperature();
 float ha_client_temperature_c();
+bool ha_client_has_sun_state();
+bool ha_client_sun_is_down();
 
 bool ha_client_set_area_brightness_percent(int percent);
 bool ha_client_turn_area_on(int brightnessPercent = -1);

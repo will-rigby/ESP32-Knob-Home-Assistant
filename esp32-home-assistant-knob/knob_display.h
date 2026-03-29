@@ -13,3 +13,4 @@ bool knob_display_begin();
 bool knob_display_ready();
 Adafruit_GFX &knob_display_canvas();
 void knob_display_flush();
+void knob_display_set_backlight_percent(uint8_t percent);

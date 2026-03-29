@@ -32,10 +32,13 @@ bool gAuthenticated = false;
 bool gReady = false;
 bool gHaveAreaSelection = false;
 bool gTemperatureValid = false;
+bool gSunValid = false;
+bool gSunDown = false;
 float gTemperatureC = 0.0f;
 unsigned long gLastConnectAttemptMs = 0;
 unsigned long gLastRefreshMs = 0;
 unsigned long gLastWifiBeginMs = 0;
+// HA requires websocket message ids to increase monotonically for the life of the connection.
 uint32_t gNextMessageId = 1;
 uint32_t gMsgAreaList = 0;
 uint32_t gMsgExtractTarget = 0;
@@ -51,11 +54,13 @@ int findLightIndexByEntityId(const String &entityId);
 void updateLightFromState(HALightState &light, JsonObjectConst state);
 void updateTemperatureFromState(const String &entityId, JsonObjectConst state);
 
+// Returns true when a config value still contains its placeholder text.
 bool hasPlaceholder(const char *value)
 {
     return String(value).startsWith("YOUR_");
 }
 
+// Clears the cached HA area list.
 void clearAreas()
 {
     for (size_t i = 0; i < kMaxAreas; ++i) {
@@ -64,6 +69,7 @@ void clearAreas()
     gAreaCount = 0;
 }
 
+// Clears the tracked lights and temperature entities for the current area.
 void clearLights()
 {
     for (size_t i = 0; i < kMaxLights; ++i) {
@@ -78,6 +84,7 @@ void clearLights()
     gTemperatureC = 0.0f;
 }
 
+// Serializes and sends a JSON command over the HA websocket.
 void sendJson(const JsonDocument &doc)
 {
     String payload;
@@ -85,16 +92,19 @@ void sendJson(const JsonDocument &doc)
     gClient.send(payload);
 }
 
+// Returns true when the selected area index points at a valid loaded area.
 bool selectedAreaAvailable()
 {
     return gHaveAreaSelection && gSelectedAreaIndex < gAreaCount && gAreas[gSelectedAreaIndex].valid;
 }
 
+// Allocates the next monotonically increasing websocket message id.
 uint32_t nextMessageId()
 {
     return gNextMessageId++;
 }
 
+// Builds the base Home Assistant HTTP URL from the configured host and port.
 String makeBaseUrl()
 {
     String url = HA_USE_SSL ? "https://" : "http://";
@@ -104,6 +114,7 @@ String makeBaseUrl()
     return url;
 }
 
+// Converts common HTTP status codes into human-readable text for USB logging.
 String makeHttpStatusText(int code)
 {
     switch (code) {
@@ -124,12 +135,14 @@ String makeHttpStatusText(int code)
     }
 }
 
+// Updates the public ready flag and status once area state has been refreshed.
 void updateReadyStatus()
 {
     gReady = selectedAreaAvailable() && gLightCount > 0;
     gStatus = gReady ? "Area ready" : "Area has no light state";
 }
 
+// Labels websocket request ids so errors can say which request failed.
 String requestLabelForId(uint32_t id)
 {
     if (id == gMsgAreaList) {
@@ -150,6 +163,7 @@ String requestLabelForId(uint32_t id)
     return "Service";
 }
 
+// Fetches a single tracked entity state over HTTP and folds it into local cache.
 bool fetchStateForEntity(const String &entityId)
 {
     HTTPClient http;
@@ -213,6 +227,7 @@ bool fetchStateForEntity(const String &entityId)
         return false;
     }
 
+    // Initial room state is fetched per tracked entity rather than pulling all HA states at once.
     const int lightIndex = findLightIndexByEntityId(entityId);
     if (lightIndex >= 0) {
         updateLightFromState(gLights[lightIndex], state);
@@ -227,6 +242,55 @@ bool fetchStateForEntity(const String &entityId)
     return false;
 }
 
+// Fetches `sun.sun` so the UI can decide whether to dim the display at night.
+void fetchSunState()
+{
+    HTTPClient http;
+    const String url = makeBaseUrl() + "/api/states/sun.sun";
+
+#if HA_USE_SSL
+    WiFiClientSecure secureClient;
+    secureClient.setInsecure();
+    secureClient.setTimeout(5000);
+    if (!http.begin(secureClient, url)) {
+        return;
+    }
+#else
+    WiFiClient client;
+    client.setTimeout(5000);
+    if (!http.begin(client, url)) {
+        return;
+    }
+#endif
+
+    http.setReuse(false);
+    http.addHeader("Authorization", String("Bearer ") + HA_ACCESS_TOKEN, true, true);
+    http.addHeader("Accept", "application/json");
+
+    const int httpCode = http.GET();
+    if (httpCode != 200) {
+        http.end();
+        return;
+    }
+
+    StaticJsonDocument<1024> doc;
+    const DeserializationError error = deserializeJson(doc, http.getString());
+    http.end();
+    if (error) {
+        return;
+    }
+
+    // `sun.sun` is enough to decide whether the panel should dim with the room at night.
+    const char *state = doc["state"];
+    if (state == nullptr) {
+        return;
+    }
+
+    gSunDown = String(state) == "below_horizon";
+    gSunValid = true;
+}
+
+// Cancels the current realtime subscription before switching areas or reconnecting.
 void unsubscribeStateChangedSubscription()
 {
     if (!gAuthenticated || gActiveStateSubscription == 0) {
@@ -243,6 +307,7 @@ void unsubscribeStateChangedSubscription()
     gStatus = "Unsubscribing state updates";
 }
 
+// Requests the Home Assistant area registry list over the websocket API.
 void requestAreaList()
 {
     if (!gAuthenticated) {
@@ -257,6 +322,7 @@ void requestAreaList()
     gStatus = "Requesting areas";
 }
 
+// Expands the selected area into referenced entities so lights and sensors can be tracked.
 void requestSelectedAreaEntities()
 {
     if (!gAuthenticated || !selectedAreaAvailable()) {
@@ -275,6 +341,7 @@ void requestSelectedAreaEntities()
     gStatus = "Requesting area entities";
 }
 
+// Refreshes only the selected area's tracked entity states over HTTP.
 void requestStates()
 {
     if (!gAuthenticated || !selectedAreaAvailable()) {
@@ -295,9 +362,11 @@ void requestStates()
         return;
     }
 
+    fetchSunState();
     updateReadyStatus();
 }
 
+// Subscribes to realtime updates for the currently tracked entities, with fallback behavior.
 void requestStateChangedSubscription()
 {
     if (!gAuthenticated) {
@@ -315,6 +384,7 @@ void requestStateChangedSubscription()
     gMsgSubscribeStateChanged = nextMessageId();
     doc["id"] = gMsgSubscribeStateChanged;
     if (gUseTriggerSubscription) {
+        // Prefer a narrow subscription for only the current area's entities.
         doc["type"] = "subscribe_trigger";
         JsonObject trigger = doc["trigger"].to<JsonObject>();
         trigger["platform"] = "state";
@@ -326,6 +396,7 @@ void requestStateChangedSubscription()
             entityIds.add(gTemperatureEntities[i]);
         }
     } else {
+        // Fall back to the broader event feed if the filtered subscription is not accepted.
         doc["type"] = "subscribe_events";
         doc["event_type"] = "state_changed";
     }
@@ -333,6 +404,7 @@ void requestStateChangedSubscription()
     gStatus = gUseTriggerSubscription ? "Subscribing filtered state" : "Subscribing state_changed";
 }
 
+// Converts an entity id like `light.bedroom_lamp` into a readable default label.
 String makeFriendlyName(const String &entityId)
 {
     String name = entityId;
@@ -347,6 +419,7 @@ String makeFriendlyName(const String &entityId)
     return name;
 }
 
+// Finds the cached light index for an entity id, or -1 if it is not tracked.
 int findLightIndexByEntityId(const String &entityId)
 {
     for (size_t i = 0; i < gLightCount; ++i) {
@@ -357,6 +430,7 @@ int findLightIndexByEntityId(const String &entityId)
     return -1;
 }
 
+// Returns true when any supported color mode implies full RGB-style control.
 bool lightSupportsColorModes(JsonVariantConst colorModes)
 {
     if (!colorModes.is<JsonArrayConst>()) {
@@ -372,6 +446,7 @@ bool lightSupportsColorModes(JsonVariantConst colorModes)
     return false;
 }
 
+// Returns true when a supported color mode list includes color temperature control.
 bool lightSupportsColorTempModes(JsonVariantConst colorModes)
 {
     if (!colorModes.is<JsonArrayConst>()) {
@@ -387,11 +462,13 @@ bool lightSupportsColorTempModes(JsonVariantConst colorModes)
     return false;
 }
 
+// Packs 8-bit RGB values into RGB565 for the UI arc color.
 uint16_t rgb888To565(uint8_t red, uint8_t green, uint8_t blue)
 {
     return static_cast<uint16_t>(((red & 0xF8) << 8) | ((green & 0xFC) << 3) | (blue >> 3));
 }
 
+// Updates one cached light from a Home Assistant state object.
 void updateLightFromState(HALightState &light, JsonObjectConst state)
 {
     const char *friendlyName = state["attributes"]["friendly_name"];
@@ -421,6 +498,7 @@ void updateLightFromState(HALightState &light, JsonObjectConst state)
     }
 }
 
+// Updates the cached area temperature if the entity belongs to the selected room.
 void updateTemperatureFromState(const String &entityId, JsonObjectConst state)
 {
     bool trackedTemperatureEntity = false;
@@ -451,6 +529,7 @@ void updateTemperatureFromState(const String &entityId, JsonObjectConst state)
     }
 }
 
+// Applies the persisted selection once fresh areas have been loaded.
 void selectInitialArea()
 {
     if (gAreaCount == 0) {
@@ -464,6 +543,7 @@ void selectInitialArea()
     gHaveAreaSelection = true;
 }
 
+// Parses the websocket area list result into the local area cache.
 void handleAreaListResult(JsonDocument &doc)
 {
     clearAreas();
@@ -501,6 +581,7 @@ void handleAreaListResult(JsonDocument &doc)
     requestSelectedAreaEntities();
 }
 
+// Parses the selected area's referenced entities into tracked lights and sensors.
 void handleExtractResult(JsonDocument &doc)
 {
     clearLights();
@@ -551,6 +632,7 @@ void handleExtractResult(JsonDocument &doc)
     requestStates();
 }
 
+// Handles all inbound websocket messages from Home Assistant.
 void handleMessage(WebsocketsMessage message)
 {
     DynamicJsonDocument doc(16384);
@@ -587,6 +669,7 @@ void handleMessage(WebsocketsMessage message)
     if (type == "event") {
         const uint32_t id = doc["id"] | 0;
         if (id == gActiveStateSubscription || id == gMsgSubscribeStateChanged) {
+            // Accept both trigger-style and plain state_changed payload shapes.
             JsonObjectConst newState = doc["event"]["variables"]["trigger"]["to_state"].as<JsonObjectConst>();
             if (newState.isNull()) {
                 newState = doc["event"]["data"]["new_state"].as<JsonObjectConst>();
@@ -626,6 +709,7 @@ void handleMessage(WebsocketsMessage message)
         const bool isTrackedRequest = failedId == gMsgAreaList || failedId == gMsgExtractTarget ||
                                       failedId == gMsgGetStates || failedId == gMsgSubscribeStateChanged;
         if (failedId == gMsgSubscribeStateChanged && gUseTriggerSubscription) {
+            // Some HA setups reject subscribe_trigger here; retry immediately with subscribe_events.
             gUseTriggerSubscription = false;
             gStatus = "Trigger subscribe failed, retrying events";
             requestStateChangedSubscription();
@@ -676,6 +760,7 @@ void handleMessage(WebsocketsMessage message)
     }
 }
 
+// Tracks websocket connection lifecycle for reconnect and diagnostics.
 void handleEvent(WebsocketsEvent event, String data)
 {
     if (event == WebsocketsEvent::ConnectionOpened) {
@@ -690,6 +775,7 @@ void handleEvent(WebsocketsEvent event, String data)
     }
 }
 
+// Manages Wi-Fi connection and updates status text while associating.
 bool wifiReady()
 {
     if (WiFi.status() == WL_CONNECTED) {
@@ -736,6 +822,7 @@ bool wifiReady()
     return WiFi.status() == WL_CONNECTED;
 }
 
+// Opens the HA websocket connection when Wi-Fi is available.
 bool websocketReady()
 {
     if (gAuthenticated || gClient.available()) {
@@ -770,6 +857,7 @@ bool websocketReady()
 
 }  // namespace
 
+// Initializes HA client state and registers websocket callbacks.
 bool ha_client_begin()
 {
     clearAreas();
@@ -778,6 +866,8 @@ bool ha_client_begin()
     gReady = false;
     gHaveAreaSelection = false;
     gTemperatureValid = false;
+    gSunValid = false;
+    gSunDown = false;
     gTemperatureC = 0.0f;
     gLastConnectAttemptMs = 0;
     gLastRefreshMs = 0;
@@ -801,6 +891,7 @@ bool ha_client_begin()
     return true;
 }
 
+// Services Wi-Fi, websocket traffic, and periodic area refreshes.
 void ha_client_loop()
 {
     if (!wifiReady()) {
@@ -828,21 +919,25 @@ void ha_client_loop()
     }
 }
 
+// Returns whether the selected area currently has usable light state.
 bool ha_client_ready()
 {
     return gReady;
 }
 
+// Returns the current HA status string for USB logging and UI refresh decisions.
 const char *ha_client_status()
 {
     return gStatus.c_str();
 }
 
+// Returns the number of loaded Home Assistant areas.
 size_t ha_client_area_count()
 {
     return gAreaCount;
 }
 
+// Returns one cached Home Assistant area by index.
 HAAreaState ha_client_area(size_t index)
 {
     if (index >= gAreaCount) {
@@ -851,6 +946,7 @@ HAAreaState ha_client_area(size_t index)
     return gAreas[index];
 }
 
+// Switches the selected area and reloads its tracked entities.
 bool ha_client_set_selected_area_index(size_t index)
 {
     if (index >= gAreaCount) {
@@ -865,26 +961,31 @@ bool ha_client_set_selected_area_index(size_t index)
     return true;
 }
 
+// Returns the currently selected area index.
 size_t ha_client_selected_area_index()
 {
     return gSelectedAreaIndex;
 }
 
+// Returns the selected area's name or a placeholder when nothing is loaded yet.
 String ha_client_selected_area_name()
 {
     return selectedAreaAvailable() ? gAreas[gSelectedAreaIndex].name : String("Area");
 }
 
+// Returns the selected area's Home Assistant `area_id`.
 String ha_client_selected_area_id()
 {
     return selectedAreaAvailable() ? gAreas[gSelectedAreaIndex].areaId : String();
 }
 
+// Returns the number of tracked lights in the selected area.
 size_t ha_client_light_count()
 {
     return gLightCount;
 }
 
+// Returns one tracked light by index.
 HALightState ha_client_light(size_t index)
 {
     if (index >= gLightCount) {
@@ -893,6 +994,7 @@ HALightState ha_client_light(size_t index)
     return gLights[index];
 }
 
+// Returns the average brightness percentage across tracked lights.
 int ha_client_area_brightness_percent()
 {
     if (gLightCount == 0) {
@@ -906,6 +1008,7 @@ int ha_client_area_brightness_percent()
     return sum / static_cast<int>(gLightCount);
 }
 
+// Returns true when any tracked light in the area is on.
 bool ha_client_area_is_on()
 {
     for (size_t i = 0; i < gLightCount; ++i) {
@@ -916,6 +1019,7 @@ bool ha_client_area_is_on()
     return false;
 }
 
+// Returns true when any tracked light supports RGB-style color control.
 bool ha_client_area_supports_color()
 {
     for (size_t i = 0; i < gLightCount; ++i) {
@@ -926,6 +1030,7 @@ bool ha_client_area_supports_color()
     return false;
 }
 
+// Returns true when any tracked light supports color temperature control.
 bool ha_client_area_supports_color_temp()
 {
     for (size_t i = 0; i < gLightCount; ++i) {
@@ -936,6 +1041,7 @@ bool ha_client_area_supports_color_temp()
     return false;
 }
 
+// Returns the average room color for the outer brightness arc.
 uint16_t ha_client_area_arc_color()
 {
     uint32_t red = 0;
@@ -962,6 +1068,7 @@ uint16_t ha_client_area_arc_color()
                        static_cast<uint8_t>(blue / colorLightCount));
 }
 
+// Returns the average room RGB color for seeding the picker and arc.
 HARgbColor ha_client_area_rgb_color()
 {
     HARgbColor color = {255, 192, 0, false};
@@ -991,16 +1098,31 @@ HARgbColor ha_client_area_rgb_color()
     return color;
 }
 
+// Returns whether the selected area currently has a temperature reading.
 bool ha_client_has_temperature()
 {
     return gTemperatureValid;
 }
 
+// Returns the selected area's cached temperature value.
 float ha_client_temperature_c()
 {
     return gTemperatureC;
 }
 
+// Returns whether a valid sun state has been fetched from Home Assistant.
+bool ha_client_has_sun_state()
+{
+    return gSunValid;
+}
+
+// Returns true when Home Assistant reports the sun is below the horizon.
+bool ha_client_sun_is_down()
+{
+    return gSunValid && gSunDown;
+}
+
+// Sends a grouped brightness update for every light in the selected area.
 bool ha_client_set_area_brightness_percent(int percent)
 {
     if (!gAuthenticated || !selectedAreaAvailable()) {
@@ -1029,6 +1151,7 @@ bool ha_client_set_area_brightness_percent(int percent)
     return true;
 }
 
+// Turns the selected area on, optionally restoring a specific brightness.
 bool ha_client_turn_area_on(int brightnessPercent)
 {
     if (!gAuthenticated || !selectedAreaAvailable()) {
@@ -1058,6 +1181,7 @@ bool ha_client_turn_area_on(int brightnessPercent)
     return true;
 }
 
+// Turns every tracked light in the selected area off.
 bool ha_client_turn_area_off()
 {
     if (!gAuthenticated || !selectedAreaAvailable()) {
@@ -1082,6 +1206,7 @@ bool ha_client_turn_area_off()
     return true;
 }
 
+// Applies a warm candle-style preset to the selected area.
 bool ha_client_set_area_candle_mode(int brightnessPercent)
 {
     if (!gAuthenticated || !selectedAreaAvailable()) {
@@ -1114,6 +1239,7 @@ bool ha_client_set_area_candle_mode(int brightnessPercent)
     return true;
 }
 
+// Applies an RGB color to all color-capable lights in the selected area.
 bool ha_client_set_area_rgb_color(uint8_t red, uint8_t green, uint8_t blue, int brightnessPercent)
 {
     if (!gAuthenticated || !selectedAreaAvailable()) {

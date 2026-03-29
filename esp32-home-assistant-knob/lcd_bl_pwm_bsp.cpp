@@ -3,6 +3,7 @@
 #include "driver/ledc.h"
 #include "lcd_config.h"
 
+// Configures the LEDC timer/channel used to drive the LCD backlight pin.
 void lcd_bl_pwm_bsp_init(uint16_t duty)
 {
     ledc_timer_config_t timer_conf = {};
@@ -24,6 +25,7 @@ void lcd_bl_pwm_bsp_init(uint16_t duty)
     ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_channel_config(&ledc_conf));
 }
 
+// Updates the backlight PWM duty cycle after initialization.
 void setUpdutySubdivide(uint16_t duty)
 {
     ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty));

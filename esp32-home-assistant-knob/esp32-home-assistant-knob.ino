@@ -40,8 +40,10 @@ LightState gFallbackLights[kFallbackLightCount] = {
     {"Kitchen", 80},
 };
 
+// Encoder callbacks only enqueue direction bits; step math lives in the task below.
 EventGroupHandle_t gKnobEvents = nullptr;
 knob_handle_t gKnob = nullptr;
+// A single render task owns the panel so display flushes cannot overlap.
 TaskHandle_t gRenderTaskHandle = nullptr;
 size_t gSelectedLight = 0;
 int gLastReportedBrightness = -1;
@@ -59,6 +61,7 @@ int gLastNonZeroBrightnessStep = kDialSteps / 2;
 ScreenMode gScreenMode = ScreenMode::Main;
 bool gTouchWasDown = false;
 bool gDisplayInitAttempted = false;
+int gLastBacklightPercent = -1;
 bool gColorConfirmVisible = false;
 bool gColorSelectionValid = false;
 uint16_t gColorPickerX = 180;
@@ -100,12 +103,14 @@ void applySelectedAreaIfAvailable();
 int currentAreaBrightnessStep();
 int stepToBrightnessPercent(int step);
 
+// Returns the active light count, preferring Home Assistant state over local fallback data.
 size_t activeLightCount()
 {
   const size_t haCount = ha_client_light_count();
   return haCount > 0 ? haCount : kFallbackLightCount;
 }
 
+// Returns the active light's display name from HA or the local demo list.
 String activeLightName(size_t index)
 {
   if (ha_client_light_count() > 0) {
@@ -114,6 +119,7 @@ String activeLightName(size_t index)
   return gFallbackLights[index].name;
 }
 
+// Returns the active light brightness from HA or the local demo list.
 int activeLightBrightness(size_t index)
 {
   if (ha_client_light_count() > 0) {
@@ -122,6 +128,7 @@ int activeLightBrightness(size_t index)
   return gFallbackLights[index].brightness;
 }
 
+// Returns whether the active light is on based on HA state or fallback brightness.
 bool activeLightIsOn(size_t index)
 {
   if (ha_client_light_count() > 0) {
@@ -130,6 +137,7 @@ bool activeLightIsOn(size_t index)
   return activeLightBrightness(index) > 0;
 }
 
+// Returns the selected area name or a disconnected placeholder before HA is ready.
 String currentAreaName()
 {
   if (ha_client_area_count() > 0) {
@@ -138,6 +146,7 @@ String currentAreaName()
   return String("Not Connected");
 }
 
+// Returns the selected area's aggregate brightness percentage.
 int currentAreaBrightnessPercent()
 {
   if (ha_client_light_count() > 0) {
@@ -146,6 +155,7 @@ int currentAreaBrightnessPercent()
   return gFallbackLights[gSelectedLight].brightness;
 }
 
+// Returns whether any light in the selected area is currently on.
 bool currentAreaIsOn()
 {
   if (ha_client_light_count() > 0) {
@@ -154,33 +164,53 @@ bool currentAreaIsOn()
   return currentAreaBrightnessPercent() > 0;
 }
 
+// Returns whether a temperature sensor is currently tracked for the selected area.
 bool currentAreaHasTemperature()
 {
   return ha_client_has_temperature();
 }
 
+// Returns the last known area temperature in Celsius.
 float currentAreaTemperature()
 {
   return ha_client_temperature_c();
 }
 
+// Returns the current rotary position clamped to the physical detent range.
 int currentAreaBrightnessStep()
 {
   return constrain(gCurrentBrightnessStep, 0, kDialSteps - 1);
 }
 
+// Maps a physical encoder step onto Home Assistant's 0-100 brightness scale.
 int stepToBrightnessPercent(int step)
 {
   const int clampedStep = constrain(step, 0, kDialSteps - 1);
   return (clampedStep * 100 + ((kDialSteps - 1) / 2)) / (kDialSteps - 1);
 }
 
+// Maps a Home Assistant brightness percentage back onto the physical detent range.
 int brightnessPercentToStep(int percent)
 {
   const int clampedPercent = constrain(percent, 0, 100);
+  // Snap HA percentages back onto the physical detent count so UI and knob stay aligned.
   return (clampedPercent * (kDialSteps - 1) + 50) / 100;
 }
 
+// Chooses the display backlight level based on day/night state and room brightness.
+int targetBacklightPercent()
+{
+  if (!knob_display_ready()) {
+    return 100;
+  }
+  if (ha_client_has_sun_state() && ha_client_sun_is_down()) {
+    // Night mode follows room brightness, but never lets the panel become unreadable.
+    return constrain(currentAreaBrightnessPercent(), 5, 100);
+  }
+  return 100;
+}
+
+// Restores the last selected area index from EEPROM if a valid marker is present.
 void loadSelectedAreaFromEeprom()
 {
   if (EEPROM.read(kAreaIndexAddr) == kAreaIndexMarker) {
@@ -188,6 +218,7 @@ void loadSelectedAreaFromEeprom()
   }
 }
 
+// Persists the currently selected area index so boot resumes in the same room.
 void saveSelectedAreaToEeprom()
 {
   EEPROM.write(kAreaIndexAddr, kAreaIndexMarker);
@@ -195,6 +226,7 @@ void saveSelectedAreaToEeprom()
   EEPROM.commit();
 }
 
+// Applies the saved area selection once HA area data has been loaded.
 void applySelectedAreaIfAvailable()
 {
   const size_t areaCount = ha_client_area_count();
@@ -212,21 +244,26 @@ void applySelectedAreaIfAvailable()
   ha_client_set_selected_area_index(gSelectedAreaIndex);
 }
 
+// Queues one detent step in the counter-clockwise direction.
 void onKnobLeft(void *, void *) {
   xEventGroupSetBits(gKnobEvents, kEventLeft);
 }
 
+// Queues one detent step in the clockwise direction.
 void onKnobRight(void *, void *) {
   xEventGroupSetBits(gKnobEvents, kEventRight);
 }
 
+// Wakes the dedicated render task to redraw the current screen state.
 void requestRender()
 {
   if (gRenderTaskHandle != nullptr) {
+    // Repeated state changes can coalesce into one redraw on the render core.
     xTaskNotifyGive(gRenderTaskHandle);
   }
 }
 
+// Captures current state, draws the active screen, and flushes it to the panel.
 void performRender()
 {
   gCurrentBrightnessStep = brightnessPercentToStep(currentAreaBrightnessPercent());
@@ -259,6 +296,7 @@ void performRender()
   knob_display_flush();
 }
 
+// Dedicated UI task that serializes all display drawing and flushes.
 void renderTask(void *arg)
 {
   (void)arg;
@@ -268,6 +306,7 @@ void renderTask(void *arg)
   }
 }
 
+// Draws a rounded rectangular text button used by list and picker actions.
 void drawButton(Adafruit_GFX &gfx, int x, int y, int w, int h, const char *label, bool enabled = true)
 {
   const uint16_t outline = enabled ? KNOB_DISPLAY_COLOR_CYAN : KNOB_DISPLAY_COLOR_GREY;
@@ -280,6 +319,7 @@ void drawButton(Adafruit_GFX &gfx, int x, int y, int w, int h, const char *label
   gfx.print(label);
 }
 
+// Draws the outer brightness ring as a filled annular sector.
 void drawOuterArc(Adafruit_GFX &gfx, int step)
 {
   const int cx = 180;
@@ -295,6 +335,7 @@ void drawOuterArc(Adafruit_GFX &gfx, int step)
     return;
   }
 
+  // Fill the ring as an annular sector so the arc reads as a solid band on the round display.
   for (int y = cy - outerR; y <= cy + outerR; ++y) {
     const int dy = y - cy;
     for (int x = cx - outerR; x <= cx + outerR; ++x) {
@@ -317,6 +358,7 @@ void drawOuterArc(Adafruit_GFX &gfx, int step)
   }
 }
 
+// Draws a circular icon button shell with optional filled active state.
 void drawIconButtonCircle(Adafruit_GFX &gfx, int cx, int cy, int radius, bool enabled, bool filled)
 {
   const uint16_t outline = enabled ? KNOB_DISPLAY_COLOR_WHITE : KNOB_DISPLAY_COLOR_GREY;
@@ -326,6 +368,7 @@ void drawIconButtonCircle(Adafruit_GFX &gfx, int cx, int cy, int radius, bool en
   gfx.fillCircle(cx, cy, radius - kBorderThickness, fill);
 }
 
+// Draws the house icon used for the area selector button.
 void drawHouseIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color)
 {
   gfx.drawTriangle(cx - 12, cy - 2, cx, cy - 14, cx + 12, cy - 2, color);
@@ -336,6 +379,7 @@ void drawHouseIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color)
   gfx.drawRect(cx - 1, cy + 3, 2, 9, color);
 }
 
+// Draws the candle icon used for warm-color mode.
 void drawCandleIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color)
 {
   const uint16_t flameColor = 0xFCA0;
@@ -350,6 +394,7 @@ void drawCandleIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color)
   gfx.drawLine(cx + 4, cy - 15, cx + 2, cy - 9, flameColor);
 }
 
+// Draws the top light toggle icon.
 void drawPowerLightIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color)
 {
   gfx.drawCircle(cx, cy - 2, 9, color);
@@ -358,6 +403,7 @@ void drawPowerLightIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color)
   gfx.drawRect(cx - 3, cy + 6, 6, 6, color);
 }
 
+// Draws the color button as a compact hue wheel inside the circular button frame.
 void drawColorWheelButton(Adafruit_GFX &gfx, int cx, int cy, int radius, bool enabled)
 {
   drawIconButtonCircle(gfx, cx, cy, radius, enabled, false);
@@ -383,6 +429,7 @@ void drawColorWheelButton(Adafruit_GFX &gfx, int cx, int cy, int radius, bool en
   }
 }
 
+// Draws the main dashboard screen with arc, area name, temperature, and controls.
 void drawMainScreen(Adafruit_GFX &gfx)
 {
   gfx.setTextWrap(false);
@@ -411,6 +458,7 @@ void drawMainScreen(Adafruit_GFX &gfx)
   drawCandleIcon(gfx, 248, 266, ha_client_area_supports_color_temp() ? KNOB_DISPLAY_COLOR_WHITE : KNOB_DISPLAY_COLOR_GREY);
 }
 
+// Draws the full-screen RGB picker and its transient action buttons.
 void drawColorPickerScreen(Adafruit_GFX &gfx)
 {
   constexpr int kCenterX = 180;
@@ -446,6 +494,7 @@ void drawColorPickerScreen(Adafruit_GFX &gfx)
   }
 }
 
+// Draws the paged area-selection list.
 void drawAreaListScreen(Adafruit_GFX &gfx)
 {
   gfx.setTextWrap(false);
@@ -483,11 +532,13 @@ void drawAreaListScreen(Adafruit_GFX &gfx)
   drawButton(gfx, 108, 270, 144, 40, "Back", true);
 }
 
+// Returns true when a touch point falls within a rectangle.
 bool pointInRect(uint16_t x, uint16_t y, int rx, int ry, int rw, int rh)
 {
   return x >= rx && x < (rx + rw) && y >= ry && y < (ry + rh);
 }
 
+// Returns true when a touch point falls within a circle.
 bool pointInCircle(uint16_t x, uint16_t y, int cx, int cy, int radius)
 {
   const int dx = static_cast<int>(x) - cx;
@@ -495,6 +546,7 @@ bool pointInCircle(uint16_t x, uint16_t y, int cx, int cy, int radius)
   return (dx * dx) + (dy * dy) <= (radius * radius);
 }
 
+// Draws text centered from its actual rendered bounds.
 void drawCenteredText(Adafruit_GFX &gfx, const String &text, int centerX, int baselineY, uint8_t textSize, uint16_t color)
 {
   int16_t x1 = 0;
@@ -508,6 +560,7 @@ void drawCenteredText(Adafruit_GFX &gfx, const String &text, int centerX, int ba
   gfx.print(text);
 }
 
+// Chooses the temperature text color based on the configured comfort bands.
 uint16_t temperatureTextColor(float temperatureC)
 {
   if (temperatureC < 25.0f) {
@@ -519,6 +572,7 @@ uint16_t temperatureTextColor(float temperatureC)
   return 0xF980;
 }
 
+// Chooses the largest title text size that still fits the circular layout.
 uint8_t areaTitleTextSize(Adafruit_GFX &gfx, const String &text)
 {
   constexpr int kMaxTitleWidth = 270;
@@ -536,6 +590,7 @@ uint8_t areaTitleTextSize(Adafruit_GFX &gfx, const String &text)
   return 1;
 }
 
+// Converts a hue angle into an RGB565 color for wheel rendering.
 uint16_t hueToRgb565(float hueDegrees)
 {
   const float hue = fmodf(hueDegrees, 360.0f) / 60.0f;
@@ -559,11 +614,13 @@ uint16_t hueToRgb565(float hueDegrees)
   return static_cast<uint16_t>(((red & 0xF8) << 8) | ((green & 0xFC) << 3) | (blue >> 3));
 }
 
+// Packs 8-bit RGB into the panel's RGB565 format.
 uint16_t rgb888To565(uint8_t red, uint8_t green, uint8_t blue)
 {
   return static_cast<uint16_t>(((red & 0xF8) << 8) | ((green & 0xFC) << 3) | (blue >> 3));
 }
 
+// Converts a picker point into a saturated RGB color on the wheel.
 void pickerColorFromPoint(int x, int y, uint8_t *red, uint8_t *green, uint8_t *blue)
 {
   constexpr float kCenterX = 180.0f;
@@ -602,6 +659,7 @@ void pickerColorFromPoint(int x, int y, uint8_t *red, uint8_t *green, uint8_t *b
   *blue = static_cast<uint8_t>(b * 255.0f);
 }
 
+// Constrains a touch point to the nearest valid point within the color wheel.
 bool clampPointToColorWheel(uint16_t *x, uint16_t *y)
 {
   constexpr float kCenterX = 180.0f;
@@ -623,8 +681,10 @@ bool clampPointToColorWheel(uint16_t *x, uint16_t *y)
   return true;
 }
 
+// Enters color-picker mode seeded from the room's current HA color.
 void enterColorPicker()
 {
+  // Start from the room's current color so the picker feels like editing, not resetting.
   HARgbColor currentColor = ha_client_area_rgb_color();
   gPickerRed = currentColor.red;
   gPickerGreen = currentColor.green;
@@ -637,6 +697,7 @@ void enterColorPicker()
   gScreenMode = ScreenMode::ColorPicker;
 }
 
+// Handles all touch interactions for the main UI, area list, and color picker.
 void handleTouch()
 {
   uint16_t x = 0;
@@ -644,6 +705,7 @@ void handleTouch()
   const bool down = touch_get(&x, &y);
 
   if (gScreenMode == ScreenMode::ColorPicker) {
+    // Keep the bottom action strip from being interpreted as a wheel drag.
     if (!down) {
       gTouchWasDown = false;
       return;
@@ -815,6 +877,7 @@ void handleTouch()
   }
 }
 
+// Consumes encoder events and translates them into grouped room brightness updates.
 void encoderTask(void *arg) {
   while (true) {
     EventBits_t bits = xEventGroupWaitBits(
@@ -842,6 +905,7 @@ void encoderTask(void *arg) {
       }
       const int brightness = stepToBrightnessPercent(step);
       if (ha_client_light_count() > 0) {
+        // Brightness is applied to the selected area as a grouped HA command.
         if (ha_client_set_area_brightness_percent(brightness)) {
           USBSerial.printf("[ha] light.turn_on area=%s brightness_pct=%d step=%d/%d\n",
                            ha_client_selected_area_id().c_str(), brightness, step, kDialSteps - 1);
@@ -861,6 +925,7 @@ void encoderTask(void *arg) {
 
 }  // namespace
 
+// Initializes USB serial, input devices, HA client, tasks, and persisted area selection.
 void setup() {
   USBSerial.begin(115200);
   delay(200);
@@ -914,6 +979,7 @@ void setup() {
   requestRender();
 }
 
+// Runs HA/network updates, deferred display init, touch handling, and render invalidation.
 void loop() {
   ha_client_loop();
   if (!gDisplayInitAttempted && WiFi.status() == WL_CONNECTED) {
@@ -959,6 +1025,12 @@ void loop() {
   }
   if (needsRender) {
     requestRender();
+  }
+
+  const int backlightPercent = targetBacklightPercent();
+  if (backlightPercent != gLastBacklightPercent) {
+    gLastBacklightPercent = backlightPercent;
+    knob_display_set_backlight_percent(static_cast<uint8_t>(backlightPercent));
   }
   delay(100);
 }
