@@ -1,0 +1,177 @@
+#include "knob_display.h"
+#include <Adafruit_GFX.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "esp_heap_caps.h"
+#include "driver/spi_master.h"
+#include "esp_check.h"
+#include "esp_lcd_panel_interface.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_vendor.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_commands.h"
+#include "esp_lcd_sh8601.h"
+#include "lcd_bl_pwm_bsp.h"
+#include "lcd_config.h"
+#include "sh8601_init.h"
+
+namespace {
+
+constexpr int kDisplayWidth = EXAMPLE_LCD_H_RES;
+constexpr int kDisplayHeight = EXAMPLE_LCD_V_RES;
+constexpr spi_host_device_t kLcdHost = SPI2_HOST;
+
+class PsramCanvas16 : public GFXcanvas16 {
+public:
+    PsramCanvas16(uint16_t w, uint16_t h)
+        : GFXcanvas16(w, h, false)
+    {
+        const size_t bufferBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * sizeof(uint16_t);
+        buffer = static_cast<uint16_t *>(heap_caps_malloc(bufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (buffer != nullptr) {
+            memset(buffer, 0, bufferBytes);
+        }
+        buffer_owned = false;
+    }
+
+    ~PsramCanvas16()
+    {
+        if (buffer != nullptr) {
+            heap_caps_free(buffer);
+            buffer = nullptr;
+        }
+    }
+};
+
+esp_lcd_panel_handle_t gPanelHandle = nullptr;
+esp_lcd_panel_io_handle_t gPanelIoHandle = nullptr;
+PsramCanvas16 *gCanvas = nullptr;
+SemaphoreHandle_t gFlushDone = nullptr;
+bool gDisplayReady = false;
+
+bool onColorTransferDone(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *user_ctx)
+{
+    BaseType_t highTaskWoken = pdFALSE;
+    SemaphoreHandle_t flushDone = static_cast<SemaphoreHandle_t>(user_ctx);
+    if (flushDone != nullptr) {
+        xSemaphoreGiveFromISR(flushDone, &highTaskWoken);
+    }
+    return highTaskWoken == pdTRUE;
+}
+
+bool flushCanvas()
+{
+    if (!gDisplayReady || gCanvas == nullptr || gFlushDone == nullptr) {
+        return false;
+    }
+
+    xSemaphoreTake(gFlushDone, 0);
+    gCanvas->byteSwap();
+    if (esp_lcd_panel_draw_bitmap(gPanelHandle, 0, 0, kDisplayWidth, kDisplayHeight, gCanvas->getBuffer()) != ESP_OK) {
+        gCanvas->byteSwap();
+        return false;
+    }
+    const bool flushOk = xSemaphoreTake(gFlushDone, pdMS_TO_TICKS(250)) == pdTRUE;
+    gCanvas->byteSwap();
+    return flushOk;
+}
+
+}  // namespace
+
+bool knob_display_begin()
+{
+    if (gDisplayReady) {
+        return true;
+    }
+
+    if (gCanvas == nullptr) {
+        gCanvas = new PsramCanvas16(kDisplayWidth, kDisplayHeight);
+        if (gCanvas == nullptr || gCanvas->getBuffer() == nullptr) {
+            delete gCanvas;
+            gCanvas = nullptr;
+            return false;
+        }
+    }
+
+    if (gFlushDone == nullptr) {
+        gFlushDone = xSemaphoreCreateBinary();
+        if (gFlushDone == nullptr) {
+            return false;
+        }
+    }
+
+    spi_bus_config_t buscfg = {};
+    buscfg.sclk_io_num = EXAMPLE_PIN_NUM_LCD_PCLK;
+    buscfg.data0_io_num = EXAMPLE_PIN_NUM_LCD_DATA0;
+    buscfg.data1_io_num = EXAMPLE_PIN_NUM_LCD_DATA1;
+    buscfg.data2_io_num = EXAMPLE_PIN_NUM_LCD_DATA2;
+    buscfg.data3_io_num = EXAMPLE_PIN_NUM_LCD_DATA3;
+    buscfg.max_transfer_sz = EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES * LCD_BIT_PER_PIXEL / 8;
+
+    if (spi_bus_initialize(kLcdHost, &buscfg, SPI_DMA_CH_AUTO) != ESP_OK) {
+        return false;
+    }
+
+    esp_lcd_panel_io_spi_config_t io_config = {};
+    io_config.cs_gpio_num = EXAMPLE_PIN_NUM_LCD_CS;
+    io_config.dc_gpio_num = -1;
+    io_config.spi_mode = 0;
+    io_config.pclk_hz = 40 * 1000 * 1000;
+    io_config.trans_queue_depth = 1;
+    io_config.on_color_trans_done = onColorTransferDone;
+    io_config.user_ctx = gFlushDone;
+    io_config.lcd_cmd_bits = 32;
+    io_config.lcd_param_bits = 8;
+    io_config.flags.quad_mode = true;
+    if (esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)kLcdHost, &io_config, &gPanelIoHandle) != ESP_OK) {
+        return false;
+    }
+
+    sh8601_vendor_config_t vendor_config = {};
+    vendor_config.init_cmds = g_sh8601_init_cmds;
+    vendor_config.init_cmds_size = static_cast<uint16_t>(g_sh8601_init_cmd_count);
+    vendor_config.flags.use_qspi_interface = 1;
+
+    esp_lcd_panel_dev_config_t panel_config = {};
+    panel_config.reset_gpio_num = EXAMPLE_PIN_NUM_LCD_RST;
+    panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
+    panel_config.bits_per_pixel = LCD_BIT_PER_PIXEL;
+    panel_config.vendor_config = &vendor_config;
+
+    if (esp_lcd_new_panel_sh8601(gPanelIoHandle, &panel_config, &gPanelHandle) != ESP_OK) {
+        return false;
+    }
+    if (esp_lcd_panel_reset(gPanelHandle) != ESP_OK) {
+        return false;
+    }
+    if (esp_lcd_panel_init(gPanelHandle) != ESP_OK) {
+        return false;
+    }
+    if (esp_lcd_panel_disp_on_off(gPanelHandle, true) != ESP_OK) {
+        return false;
+    }
+
+    lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);
+    gDisplayReady = true;
+    gCanvas->fillScreen(KNOB_DISPLAY_COLOR_BLACK);
+    if (!flushCanvas()) {
+        gDisplayReady = false;
+        return false;
+    }
+    return true;
+}
+
+bool knob_display_ready()
+{
+    return gDisplayReady;
+}
+
+Adafruit_GFX &knob_display_canvas()
+{
+    return *gCanvas;
+}
+
+void knob_display_flush()
+{
+    (void)flushCanvas();
+}

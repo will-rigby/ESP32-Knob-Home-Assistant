@@ -1,0 +1,3 @@
+libraries/*
+examples/*
+esp32-home-assistant-knob/secrets.h
