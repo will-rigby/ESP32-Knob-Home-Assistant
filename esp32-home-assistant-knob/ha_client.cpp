@@ -15,6 +15,7 @@ namespace {
 constexpr size_t kMaxAreas = 16;
 constexpr size_t kMaxLights = 12;
 constexpr size_t kMaxTemperatureEntities = 8;
+constexpr unsigned long kLocalOverrideWindowMs = 10000;
 constexpr unsigned long kReconnectIntervalMs = 5000;
 constexpr unsigned long kRefreshIntervalMs = 30000;
 constexpr unsigned long kWifiRetryIntervalMs = 15000;
@@ -49,10 +50,12 @@ uint32_t gActiveStateSubscription = 0;
 String gLastHttpStatus = "";
 String gStatus = "Not started";
 bool gUseTriggerSubscription = true;
+unsigned long gIgnoreLightStateEventsUntilMs = 0;
 
 int findLightIndexByEntityId(const String &entityId);
 void updateLightFromState(HALightState &light, JsonObjectConst state);
 void updateTemperatureFromState(const String &entityId, JsonObjectConst state);
+void beginLocalOverrideWindow();
 
 // Returns true when a config value still contains its placeholder text.
 bool hasPlaceholder(const char *value)
@@ -477,7 +480,16 @@ void updateLightFromState(HALightState &light, JsonObjectConst state)
     }
 
     const char *haState = state["state"];
-    light.isOn = haState != nullptr && String(haState) == "on";
+    const String stateText = haState != nullptr ? String(haState) : String();
+    light.isAvailable = haState != nullptr && stateText != "unavailable" && stateText != "unknown";
+    light.isOn = light.isAvailable && stateText == "on";
+
+    if (!light.isAvailable) {
+        light.brightnessPercent = 0;
+        light.supportsColor = false;
+        light.supportsColorTemp = false;
+        return;
+    }
 
     if (state["attributes"]["brightness"].is<int>()) {
         const int brightness = state["attributes"]["brightness"].as<int>();
@@ -686,6 +698,9 @@ void handleMessage(WebsocketsMessage message)
                 const String entityId = entity;
                 const int lightIndex = findLightIndexByEntityId(entityId);
                 if (lightIndex >= 0) {
+                    if (millis() < gIgnoreLightStateEventsUntilMs) {
+                        return;
+                    }
                     updateLightFromState(gLights[lightIndex], newState);
                     gStatus = "State changed";
                 } else if (entityId.startsWith("sensor.")) {
@@ -855,6 +870,12 @@ bool websocketReady()
     return true;
 }
 
+// Starts a short window where subscribed light state events are ignored after a local change.
+void beginLocalOverrideWindow()
+{
+    gIgnoreLightStateEventsUntilMs = millis() + kLocalOverrideWindowMs;
+}
+
 }  // namespace
 
 // Initializes HA client state and registers websocket callbacks.
@@ -880,6 +901,7 @@ bool ha_client_begin()
     gMsgUnsubscribeStateChanged = 0;
     gActiveStateSubscription = 0;
     gUseTriggerSubscription = true;
+    gIgnoreLightStateEventsUntilMs = 0;
 
     if (!gWsConfigured) {
         gClient.onMessage(handleMessage);
@@ -1002,17 +1024,25 @@ int ha_client_area_brightness_percent()
     }
 
     int sum = 0;
+    size_t connectedLightCount = 0;
     for (size_t i = 0; i < gLightCount; ++i) {
+        if (!gLights[i].isAvailable) {
+            continue;
+        }
         sum += gLights[i].brightnessPercent;
+        ++connectedLightCount;
     }
-    return sum / static_cast<int>(gLightCount);
+    if (connectedLightCount == 0) {
+        return 0;
+    }
+    return sum / static_cast<int>(connectedLightCount);
 }
 
 // Returns true when any tracked light in the area is on.
 bool ha_client_area_is_on()
 {
     for (size_t i = 0; i < gLightCount; ++i) {
-        if (gLights[i].isOn) {
+        if (gLights[i].isAvailable && gLights[i].isOn) {
             return true;
         }
     }
@@ -1023,7 +1053,7 @@ bool ha_client_area_is_on()
 bool ha_client_area_supports_color()
 {
     for (size_t i = 0; i < gLightCount; ++i) {
-        if (gLights[i].supportsColor) {
+        if (gLights[i].isAvailable && gLights[i].supportsColor) {
             return true;
         }
     }
@@ -1034,7 +1064,7 @@ bool ha_client_area_supports_color()
 bool ha_client_area_supports_color_temp()
 {
     for (size_t i = 0; i < gLightCount; ++i) {
-        if (gLights[i].supportsColorTemp) {
+        if (gLights[i].isAvailable && gLights[i].supportsColorTemp) {
             return true;
         }
     }
@@ -1050,7 +1080,7 @@ uint16_t ha_client_area_arc_color()
     size_t colorLightCount = 0;
 
     for (size_t i = 0; i < gLightCount; ++i) {
-        if (!gLights[i].isOn || !gLights[i].supportsColor) {
+        if (!gLights[i].isAvailable || !gLights[i].isOn || !gLights[i].supportsColor) {
             continue;
         }
         red += gLights[i].red;
@@ -1078,7 +1108,7 @@ HARgbColor ha_client_area_rgb_color()
     size_t colorLightCount = 0;
 
     for (size_t i = 0; i < gLightCount; ++i) {
-        if (!gLights[i].isOn || !gLights[i].supportsColor) {
+        if (!gLights[i].isAvailable || !gLights[i].isOn || !gLights[i].supportsColor) {
             continue;
         }
         red += gLights[i].red;
@@ -1142,6 +1172,7 @@ bool ha_client_set_area_brightness_percent(int percent)
     JsonObject serviceData = doc["service_data"].to<JsonObject>();
     serviceData["brightness_pct"] = clamped;
     sendJson(doc);
+    beginLocalOverrideWindow();
 
     for (size_t i = 0; i < gLightCount; ++i) {
         gLights[i].brightnessPercent = clamped;
@@ -1171,6 +1202,7 @@ bool ha_client_turn_area_on(int brightnessPercent)
         serviceData["brightness_pct"] = constrain(brightnessPercent, 0, 100);
     }
     sendJson(doc);
+    beginLocalOverrideWindow();
 
     const int appliedBrightness = brightnessPercent >= 0 ? constrain(brightnessPercent, 0, 100) : 100;
     for (size_t i = 0; i < gLightCount; ++i) {
@@ -1197,6 +1229,7 @@ bool ha_client_turn_area_off()
     JsonArray areas = target["area_id"].to<JsonArray>();
     areas.add(gAreas[gSelectedAreaIndex].areaId);
     sendJson(doc);
+    beginLocalOverrideWindow();
 
     for (size_t i = 0; i < gLightCount; ++i) {
         gLights[i].brightnessPercent = 0;
@@ -1227,6 +1260,7 @@ bool ha_client_set_area_candle_mode(int brightnessPercent)
     serviceData["brightness_pct"] = clampedBrightness;
     serviceData["color_temp_kelvin"] = 2000;
     sendJson(doc);
+    beginLocalOverrideWindow();
 
     for (size_t i = 0; i < gLightCount; ++i) {
         gLights[i].brightnessPercent = clampedBrightness;
@@ -1263,6 +1297,7 @@ bool ha_client_set_area_rgb_color(uint8_t red, uint8_t green, uint8_t blue, int 
     rgbColor.add(green);
     rgbColor.add(blue);
     sendJson(doc);
+    beginLocalOverrideWindow();
 
     for (size_t i = 0; i < gLightCount; ++i) {
         gLights[i].brightnessPercent = clampedBrightness;

@@ -20,6 +20,7 @@ namespace {
 constexpr int kDisplayWidth = EXAMPLE_LCD_H_RES;
 constexpr int kDisplayHeight = EXAMPLE_LCD_V_RES;
 constexpr spi_host_device_t kLcdHost = SPI2_HOST;
+constexpr int kPanelClockHz = 60 * 1000 * 1000;
 
 class PsramCanvas16 : public GFXcanvas16 {
 public:
@@ -120,7 +121,7 @@ bool knob_display_begin()
     io_config.cs_gpio_num = EXAMPLE_PIN_NUM_LCD_CS;
     io_config.dc_gpio_num = -1;
     io_config.spi_mode = 0;
-    io_config.pclk_hz = 40 * 1000 * 1000;
+    io_config.pclk_hz = kPanelClockHz;
     io_config.trans_queue_depth = 1;
     io_config.on_color_trans_done = onColorTransferDone;
     io_config.user_ctx = gFlushDone;
@@ -155,7 +156,9 @@ bool knob_display_begin()
         return false;
     }
 
-    lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);
+    const uint8_t clampedBacklight = static_cast<uint8_t>(constrain(gBacklightPercent, 0, 100));
+    const uint16_t initialDuty = static_cast<uint16_t>((static_cast<uint32_t>(clampedBacklight) * LCD_PWM_MODE_255 + 50) / 100);
+    lcd_bl_pwm_bsp_init(initialDuty);
     gDisplayReady = true;
     gCanvas->fillScreen(KNOB_DISPLAY_COLOR_BLACK);
     if (!flushCanvas()) {
@@ -177,6 +180,56 @@ Adafruit_GFX &knob_display_canvas()
     return *gCanvas;
 }
 
+// Copies a small RGB565 bitmap directly into the shared framebuffer with clipping.
+bool knob_display_blit_rgb565(int16_t x, int16_t y, uint16_t width, uint16_t height, const uint16_t *pixels)
+{
+    if (!gDisplayReady || gCanvas == nullptr || pixels == nullptr || width == 0 || height == 0) {
+        return false;
+    }
+
+    if (x >= kDisplayWidth || y >= kDisplayHeight || (x + width) <= 0 || (y + height) <= 0) {
+        return true;
+    }
+
+    uint16_t *dest = gCanvas->getBuffer();
+    if (dest == nullptr) {
+        return false;
+    }
+
+    int16_t srcX = 0;
+    int16_t srcY = 0;
+    int16_t copyWidth = static_cast<int16_t>(width);
+    int16_t copyHeight = static_cast<int16_t>(height);
+
+    if (x < 0) {
+        srcX = -x;
+        copyWidth += x;
+        x = 0;
+    }
+    if (y < 0) {
+        srcY = -y;
+        copyHeight += y;
+        y = 0;
+    }
+    if ((x + copyWidth) > kDisplayWidth) {
+        copyWidth = kDisplayWidth - x;
+    }
+    if ((y + copyHeight) > kDisplayHeight) {
+        copyHeight = kDisplayHeight - y;
+    }
+    if (copyWidth <= 0 || copyHeight <= 0) {
+        return true;
+    }
+
+    for (int16_t row = 0; row < copyHeight; ++row) {
+        uint16_t *destRow = dest + (static_cast<size_t>(y + row) * kDisplayWidth) + x;
+        const uint16_t *srcRow = pixels + (static_cast<size_t>(srcY + row) * width) + srcX;
+        memcpy(destRow, srcRow, static_cast<size_t>(copyWidth) * sizeof(uint16_t));
+    }
+
+    return true;
+}
+
 // Flushes the current off-screen canvas contents to the physical panel.
 void knob_display_flush()
 {
@@ -187,6 +240,10 @@ void knob_display_flush()
 void knob_display_set_backlight_percent(uint8_t percent)
 {
     gBacklightPercent = percent;
+    if (!gDisplayReady) {
+        return;
+    }
+
     const uint8_t clamped = static_cast<uint8_t>(constrain(percent, 0, 100));
     const uint16_t duty = static_cast<uint16_t>((static_cast<uint32_t>(clamped) * LCD_PWM_MODE_255 + 50) / 100);
     setUpdutySubdivide(duty);

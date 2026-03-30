@@ -10,6 +10,7 @@ struct HALightState {
     uint8_t green;
     uint8_t blue;
     bool isOn;
+    bool isAvailable;
     bool supportsColor;
     bool supportsColorTemp;
     bool valid;

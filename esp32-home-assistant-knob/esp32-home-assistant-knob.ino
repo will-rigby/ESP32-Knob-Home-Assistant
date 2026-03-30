@@ -3,9 +3,11 @@
 #include <EEPROM.h>
 #include <math.h>
 #include <WiFi.h>
+#include "esp_heap_caps.h"
 #include "HWCDC.h"
 #include "bidi_switch_knob.h"
 #include "cst816.h"
+#include "ha_config.h"
 #include "ha_client.h"
 #include "knob_haptics.h"
 #include "knob_display.h"
@@ -28,9 +30,42 @@ enum class ScreenMode {
   ColorPicker,
 };
 
+enum class CachedIconButton {
+  PowerOn,
+  PowerOff,
+  PowerDisabled,
+  HouseEnabled,
+  HouseDisabled,
+  ColorEnabled,
+  ColorDisabled,
+  CandleEnabled,
+  CandleDisabled,
+  Count,
+};
+
+enum class CachedTextButton {
+  Close,
+  Confirm,
+  Back,
+  UpEnabled,
+  UpDisabled,
+  DownEnabled,
+  DownDisabled,
+  ColorExit,
+  ColorApply,
+  Count,
+};
+
 struct LightState {
   const char *name;
   int brightness;
+};
+
+struct ArcSpanRow {
+  int16_t x1;
+  uint16_t len1;
+  int16_t x2;
+  uint16_t len2;
 };
 
 LightState gFallbackLights[kFallbackLightCount] = {
@@ -73,12 +108,79 @@ unsigned long gLastColorTouchMs = 0;
 
 constexpr EventBits_t kEventLeft = 1 << 0;
 constexpr EventBits_t kEventRight = 1 << 1;
+constexpr int kArcCenterX = 180;
+constexpr int kArcCenterY = 180;
+constexpr int kArcOuterRadius = 179;
+constexpr int kArcInnerRadius = 149;
+constexpr int kArcCacheRowCount = (kArcOuterRadius * 2) + 1;
+constexpr int kMainButtonRadius = 25;
+constexpr int kMainButtonBitmapSize = (kMainButtonRadius * 2) + 1;
+constexpr int kColorPickerCenterX = 180;
+constexpr int kColorPickerCenterY = 176;
+constexpr int kColorPickerRadius = 144;
+constexpr int kColorPickerBitmapSize = (kColorPickerRadius * 2) + 1;
+constexpr int kColorPickerBitmapX = kColorPickerCenterX - kColorPickerRadius;
+constexpr int kColorPickerBitmapY = kColorPickerCenterY - kColorPickerRadius;
+constexpr int kColorPickerActionButtonWidth = 84;
+constexpr int kColorPickerActionButtonHeight = 40;
+constexpr int kColorPickerExitButtonX = 88;
+constexpr int kColorPickerConfirmButtonX = 188;
+constexpr int kColorPickerActionButtonsY = 288;
+
+ArcSpanRow *gCachedArcRows[kDialSteps] = {};
+uint16_t *gCachedColorPickerBitmap = nullptr;
+GFXcanvas16 *gCachedIconButtons[static_cast<size_t>(CachedIconButton::Count)] = {};
+GFXcanvas16 *gCachedTextButtons[static_cast<size_t>(CachedTextButton::Count)] = {};
+
+#if HA_ENABLE_USB_SERIAL_DEBUG
 HWCDC USBSerial;
+
+inline void debugSerialBegin(unsigned long baudRate)
+{
+  USBSerial.begin(baudRate);
+}
+
+inline void debugPrintln()
+{
+  USBSerial.println();
+}
+
+template <typename T>
+inline void debugPrintln(const T &value)
+{
+  USBSerial.println(value);
+}
+
+template <typename... Args>
+inline void debugPrintf(const char *format, Args... args)
+{
+  USBSerial.printf(format, args...);
+}
+#else
+inline void debugSerialBegin(unsigned long)
+{
+}
+
+inline void debugPrintln()
+{
+}
+
+template <typename T>
+inline void debugPrintln(const T &)
+{
+}
+
+template <typename... Args>
+inline void debugPrintf(const char *, Args...)
+{
+}
+#endif
 
 void requestRender();
 void renderTask(void *arg);
 void performRender();
 void encoderTask(void *arg);
+void drawOuterArc(Adafruit_GFX &gfx, int step);
 void drawMainScreen(Adafruit_GFX &gfx);
 void drawAreaListScreen(Adafruit_GFX &gfx);
 void drawColorPickerScreen(Adafruit_GFX &gfx);
@@ -87,6 +189,13 @@ void drawHouseIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
 void drawCandleIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
 void drawPowerLightIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
 void drawColorWheelButton(Adafruit_GFX &gfx, int cx, int cy, int radius, bool enabled);
+GFXcanvas16 *createButtonCacheCanvas(uint16_t width, uint16_t height);
+bool ensureOuterArcCached(int step);
+bool ensureColorPickerCached();
+bool ensureIconButtonCached(CachedIconButton button);
+bool ensureTextButtonCached(CachedTextButton button);
+void drawCachedIconButton(Adafruit_GFX &gfx, int centerX, int centerY, CachedIconButton button);
+void drawCachedTextButton(Adafruit_GFX &gfx, int x, int y, CachedTextButton button);
 bool pointInCircle(uint16_t x, uint16_t y, int cx, int cy, int radius);
 void drawCenteredText(Adafruit_GFX &gfx, const String &text, int centerX, int baselineY, uint8_t textSize, uint16_t color);
 uint16_t temperatureTextColor(float temperatureC);
@@ -270,9 +379,9 @@ void performRender()
   if (gCurrentBrightnessStep > 0) {
     gLastNonZeroBrightnessStep = gCurrentBrightnessStep;
   }
-  USBSerial.printf("[area] selected=%u name=%s brightness=%d%%\n",
-                   static_cast<unsigned>(gSelectedAreaIndex), currentAreaName().c_str(), currentAreaBrightnessPercent());
-  USBSerial.printf("[ha] %s\n", ha_client_status());
+  debugPrintf("[area] selected=%u name=%s brightness=%d%%\n",
+              static_cast<unsigned>(gSelectedAreaIndex), currentAreaName().c_str(), currentAreaBrightnessPercent());
+  debugPrintf("[ha] %s\n", ha_client_status());
   gLastReportedBrightness = currentAreaBrightnessPercent();
   gLastRenderedAreaOn = currentAreaIsOn();
   gLastRenderedHasTemperature = currentAreaHasTemperature();
@@ -315,31 +424,407 @@ void drawButton(Adafruit_GFX &gfx, int x, int y, int w, int h, const char *label
   gfx.drawRoundRect(x, y, w, h, 10, outline);
   gfx.setTextColor(text);
   gfx.setTextSize(2);
-  gfx.setCursor(x + 16, y + 15);
+  int16_t textX1 = 0;
+  int16_t textY1 = 0;
+  uint16_t textW = 0;
+  uint16_t textH = 0;
+  gfx.getTextBounds(label, 0, 0, &textX1, &textY1, &textW, &textH);
+  const int cursorX = x + (w - static_cast<int>(textW)) / 2 - textX1;
+  const int cursorY = y + (h - static_cast<int>(textH)) / 2 - textY1;
+  gfx.setCursor(cursorX, cursorY);
   gfx.print(label);
+}
+
+// Allocates a small off-screen canvas used to cache static button artwork.
+GFXcanvas16 *createButtonCacheCanvas(uint16_t width, uint16_t height)
+{
+  GFXcanvas16 *canvas = new GFXcanvas16(width, height);
+  if (canvas == nullptr || canvas->getBuffer() == nullptr) {
+    delete canvas;
+    return nullptr;
+  }
+
+  canvas->fillScreen(KNOB_DISPLAY_COLOR_BLACK);
+  return canvas;
+}
+
+// Builds scanline spans for a brightness step so later renders can use fast horizontal lines.
+bool ensureOuterArcCached(int step)
+{
+  const int clampedStep = constrain(step, 0, kDialSteps - 1);
+  if (clampedStep <= 0) {
+    return true;
+  }
+
+  ArcSpanRow *&rows = gCachedArcRows[clampedStep];
+  if (rows != nullptr) {
+    return true;
+  }
+
+  rows = static_cast<ArcSpanRow *>(heap_caps_calloc(
+      static_cast<size_t>(kArcCacheRowCount), sizeof(ArcSpanRow), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (rows == nullptr) {
+    return false;
+  }
+
+  const int litDegrees = (clampedStep * 360 + ((kDialSteps - 1) / 2)) / (kDialSteps - 1);
+  const int outerR2 = kArcOuterRadius * kArcOuterRadius;
+  const int innerR2 = kArcInnerRadius * kArcInnerRadius;
+
+  for (int row = 0; row < kArcCacheRowCount; ++row) {
+    const int y = (kArcCenterY - kArcOuterRadius) + row;
+    const int dy = y - kArcCenterY;
+    bool inRun = false;
+    int runStart = 0;
+    int runCount = 0;
+
+    for (int x = kArcCenterX - kArcOuterRadius; x <= kArcCenterX + kArcOuterRadius; ++x) {
+      const int dx = x - kArcCenterX;
+      const int radiusSquared = (dx * dx) + (dy * dy);
+      bool lit = false;
+      if (radiusSquared >= innerR2 && radiusSquared <= outerR2) {
+        float angleDegrees = atan2f(static_cast<float>(dy), static_cast<float>(dx)) * 180.0f / PI;
+        angleDegrees += 90.0f;
+        if (angleDegrees < 0.0f) {
+          angleDegrees += 360.0f;
+        }
+        lit = angleDegrees <= static_cast<float>(litDegrees);
+      }
+
+      if (lit && !inRun) {
+        inRun = true;
+        runStart = x;
+      } else if (!lit && inRun) {
+        const uint16_t runLength = static_cast<uint16_t>(x - runStart);
+        if (runCount == 0) {
+          rows[row].x1 = static_cast<int16_t>(runStart);
+          rows[row].len1 = runLength;
+        } else if (runCount == 1) {
+          rows[row].x2 = static_cast<int16_t>(runStart);
+          rows[row].len2 = runLength;
+        }
+        ++runCount;
+        inRun = false;
+      }
+    }
+
+    if (inRun) {
+      const uint16_t runLength = static_cast<uint16_t>((kArcCenterX + kArcOuterRadius + 1) - runStart);
+      if (runCount == 0) {
+        rows[row].x1 = static_cast<int16_t>(runStart);
+        rows[row].len1 = runLength;
+      } else if (runCount == 1) {
+        rows[row].x2 = static_cast<int16_t>(runStart);
+        rows[row].len2 = runLength;
+      }
+    }
+  }
+
+  return true;
+}
+
+// Builds the static RGB picker wheel once so later renders can blit it directly.
+bool ensureColorPickerCached()
+{
+  if (gCachedColorPickerBitmap != nullptr) {
+    return true;
+  }
+
+  const size_t pixelCount = static_cast<size_t>(kColorPickerBitmapSize) * static_cast<size_t>(kColorPickerBitmapSize);
+  gCachedColorPickerBitmap = static_cast<uint16_t *>(heap_caps_malloc(pixelCount * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (gCachedColorPickerBitmap == nullptr) {
+    return false;
+  }
+
+  for (size_t index = 0; index < pixelCount; ++index) {
+    gCachedColorPickerBitmap[index] = KNOB_DISPLAY_COLOR_BLACK;
+  }
+
+  const int radiusSquared = kColorPickerRadius * kColorPickerRadius;
+  for (int y = 0; y < kColorPickerBitmapSize; ++y) {
+    const int screenY = kColorPickerBitmapY + y;
+    const int dy = screenY - kColorPickerCenterY;
+    for (int x = 0; x < kColorPickerBitmapSize; ++x) {
+      const int screenX = kColorPickerBitmapX + x;
+      const int dx = screenX - kColorPickerCenterX;
+      const int distanceSquared = (dx * dx) + (dy * dy);
+      if (distanceSquared > radiusSquared) {
+        continue;
+      }
+
+      uint8_t red = 255;
+      uint8_t green = 255;
+      uint8_t blue = 255;
+      pickerColorFromPoint(screenX, screenY, &red, &green, &blue);
+      gCachedColorPickerBitmap[static_cast<size_t>(y) * kColorPickerBitmapSize + x] = rgb888To565(red, green, blue);
+    }
+  }
+
+  return true;
+}
+
+// Creates and stores a cached bitmap for one of the fixed circular dashboard buttons.
+bool ensureIconButtonCached(CachedIconButton button)
+{
+  GFXcanvas16 *&canvas = gCachedIconButtons[static_cast<size_t>(button)];
+  if (canvas != nullptr) {
+    return true;
+  }
+
+  canvas = createButtonCacheCanvas(kMainButtonBitmapSize, kMainButtonBitmapSize);
+  if (canvas == nullptr) {
+    return false;
+  }
+
+  constexpr int kCenter = kMainButtonRadius;
+  switch (button) {
+    case CachedIconButton::PowerOn:
+      drawIconButtonCircle(*canvas, kCenter, kCenter, kMainButtonRadius, true, true);
+      drawPowerLightIcon(*canvas, kCenter, kCenter, KNOB_DISPLAY_COLOR_BLACK);
+      break;
+    case CachedIconButton::PowerOff:
+      drawIconButtonCircle(*canvas, kCenter, kCenter, kMainButtonRadius, true, false);
+      drawPowerLightIcon(*canvas, kCenter, kCenter, KNOB_DISPLAY_COLOR_WHITE);
+      break;
+    case CachedIconButton::PowerDisabled:
+      drawIconButtonCircle(*canvas, kCenter, kCenter, kMainButtonRadius, false, false);
+      drawPowerLightIcon(*canvas, kCenter, kCenter, KNOB_DISPLAY_COLOR_GREY);
+      break;
+    case CachedIconButton::HouseEnabled:
+      drawIconButtonCircle(*canvas, kCenter, kCenter, kMainButtonRadius, true, false);
+      drawHouseIcon(*canvas, kCenter, kCenter, KNOB_DISPLAY_COLOR_WHITE);
+      break;
+    case CachedIconButton::HouseDisabled:
+      drawIconButtonCircle(*canvas, kCenter, kCenter, kMainButtonRadius, false, false);
+      drawHouseIcon(*canvas, kCenter, kCenter, KNOB_DISPLAY_COLOR_GREY);
+      break;
+    case CachedIconButton::ColorEnabled:
+      drawColorWheelButton(*canvas, kCenter, kCenter, kMainButtonRadius, true);
+      break;
+    case CachedIconButton::ColorDisabled:
+      drawColorWheelButton(*canvas, kCenter, kCenter, kMainButtonRadius, false);
+      break;
+    case CachedIconButton::CandleEnabled:
+      drawIconButtonCircle(*canvas, kCenter, kCenter, kMainButtonRadius, true, false);
+      drawCandleIcon(*canvas, kCenter, kCenter, KNOB_DISPLAY_COLOR_WHITE);
+      break;
+    case CachedIconButton::CandleDisabled:
+      drawIconButtonCircle(*canvas, kCenter, kCenter, kMainButtonRadius, false, false);
+      drawCandleIcon(*canvas, kCenter, kCenter, KNOB_DISPLAY_COLOR_GREY);
+      break;
+    default:
+      return false;
+  }
+
+  return true;
+}
+
+// Creates and stores a cached bitmap for one of the fixed rectangular action buttons.
+bool ensureTextButtonCached(CachedTextButton button)
+{
+  GFXcanvas16 *&canvas = gCachedTextButtons[static_cast<size_t>(button)];
+  if (canvas != nullptr) {
+    return true;
+  }
+
+  int width = 0;
+  int height = 0;
+  switch (button) {
+    case CachedTextButton::Close:
+      width = 40;
+      height = 32;
+      break;
+    case CachedTextButton::Confirm:
+    case CachedTextButton::Back:
+      width = 144;
+      height = 40;
+      break;
+    case CachedTextButton::UpEnabled:
+    case CachedTextButton::UpDisabled:
+    case CachedTextButton::DownEnabled:
+    case CachedTextButton::DownDisabled:
+      width = 56;
+      height = 36;
+      break;
+    case CachedTextButton::ColorExit:
+    case CachedTextButton::ColorApply:
+      width = kColorPickerActionButtonWidth;
+      height = kColorPickerActionButtonHeight;
+      break;
+    default:
+      return false;
+  }
+
+  canvas = createButtonCacheCanvas(static_cast<uint16_t>(width), static_cast<uint16_t>(height));
+  if (canvas == nullptr) {
+    return false;
+  }
+
+  switch (button) {
+    case CachedTextButton::Close:
+      drawButton(*canvas, 0, 0, width, height, "X", true);
+      break;
+    case CachedTextButton::Confirm:
+      drawButton(*canvas, 0, 0, width, height, "Confirm", true);
+      break;
+    case CachedTextButton::Back:
+      drawButton(*canvas, 0, 0, width, height, "Back", true);
+      break;
+    case CachedTextButton::UpEnabled:
+      drawButton(*canvas, 0, 0, width, height, "^", true);
+      break;
+    case CachedTextButton::UpDisabled:
+      drawButton(*canvas, 0, 0, width, height, "^", false);
+      break;
+    case CachedTextButton::DownEnabled:
+      drawButton(*canvas, 0, 0, width, height, "v", true);
+      break;
+    case CachedTextButton::DownDisabled:
+      drawButton(*canvas, 0, 0, width, height, "v", false);
+      break;
+    case CachedTextButton::ColorExit:
+      drawButton(*canvas, 0, 0, width, height, "Back", true);
+      break;
+    case CachedTextButton::ColorApply:
+      drawButton(*canvas, 0, 0, width, height, "Apply", true);
+      break;
+    default:
+      return false;
+  }
+
+  return true;
+}
+
+// Draws a previously cached circular button, falling back to live drawing if allocation failed.
+void drawCachedIconButton(Adafruit_GFX &gfx, int centerX, int centerY, CachedIconButton button)
+{
+  (void)gfx;
+  if (ensureIconButtonCached(button)) {
+    knob_display_blit_rgb565(centerX - kMainButtonRadius, centerY - kMainButtonRadius,
+                             kMainButtonBitmapSize, kMainButtonBitmapSize,
+                             gCachedIconButtons[static_cast<size_t>(button)]->getBuffer());
+    return;
+  }
+
+  switch (button) {
+    case CachedIconButton::PowerOn:
+      drawIconButtonCircle(gfx, centerX, centerY, kMainButtonRadius, true, true);
+      drawPowerLightIcon(gfx, centerX, centerY, KNOB_DISPLAY_COLOR_BLACK);
+      break;
+    case CachedIconButton::PowerOff:
+      drawIconButtonCircle(gfx, centerX, centerY, kMainButtonRadius, true, false);
+      drawPowerLightIcon(gfx, centerX, centerY, KNOB_DISPLAY_COLOR_WHITE);
+      break;
+    case CachedIconButton::PowerDisabled:
+      drawIconButtonCircle(gfx, centerX, centerY, kMainButtonRadius, false, false);
+      drawPowerLightIcon(gfx, centerX, centerY, KNOB_DISPLAY_COLOR_GREY);
+      break;
+    case CachedIconButton::HouseEnabled:
+      drawIconButtonCircle(gfx, centerX, centerY, kMainButtonRadius, true, false);
+      drawHouseIcon(gfx, centerX, centerY, KNOB_DISPLAY_COLOR_WHITE);
+      break;
+    case CachedIconButton::HouseDisabled:
+      drawIconButtonCircle(gfx, centerX, centerY, kMainButtonRadius, false, false);
+      drawHouseIcon(gfx, centerX, centerY, KNOB_DISPLAY_COLOR_GREY);
+      break;
+    case CachedIconButton::ColorEnabled:
+      drawColorWheelButton(gfx, centerX, centerY, kMainButtonRadius, true);
+      break;
+    case CachedIconButton::ColorDisabled:
+      drawColorWheelButton(gfx, centerX, centerY, kMainButtonRadius, false);
+      break;
+    case CachedIconButton::CandleEnabled:
+      drawIconButtonCircle(gfx, centerX, centerY, kMainButtonRadius, true, false);
+      drawCandleIcon(gfx, centerX, centerY, KNOB_DISPLAY_COLOR_WHITE);
+      break;
+    case CachedIconButton::CandleDisabled:
+      drawIconButtonCircle(gfx, centerX, centerY, kMainButtonRadius, false, false);
+      drawCandleIcon(gfx, centerX, centerY, KNOB_DISPLAY_COLOR_GREY);
+      break;
+    default:
+      break;
+  }
+}
+
+// Draws a previously cached rectangular action button.
+void drawCachedTextButton(Adafruit_GFX &gfx, int x, int y, CachedTextButton button)
+{
+  (void)gfx;
+  if (ensureTextButtonCached(button)) {
+    GFXcanvas16 *canvas = gCachedTextButtons[static_cast<size_t>(button)];
+    knob_display_blit_rgb565(x, y, static_cast<uint16_t>(canvas->width()), static_cast<uint16_t>(canvas->height()),
+                             canvas->getBuffer());
+    return;
+  }
+
+  switch (button) {
+    case CachedTextButton::Close:
+      drawButton(gfx, x, y, 40, 32, "X", true);
+      break;
+    case CachedTextButton::Confirm:
+      drawButton(gfx, x, y, 144, 40, "Confirm", true);
+      break;
+    case CachedTextButton::Back:
+      drawButton(gfx, x, y, 144, 40, "Back", true);
+      break;
+    case CachedTextButton::UpEnabled:
+      drawButton(gfx, x, y, 56, 36, "^", true);
+      break;
+    case CachedTextButton::UpDisabled:
+      drawButton(gfx, x, y, 56, 36, "^", false);
+      break;
+    case CachedTextButton::DownEnabled:
+      drawButton(gfx, x, y, 56, 36, "v", true);
+      break;
+    case CachedTextButton::DownDisabled:
+      drawButton(gfx, x, y, 56, 36, "v", false);
+      break;
+    case CachedTextButton::ColorExit:
+      drawButton(gfx, x, y, kColorPickerActionButtonWidth, kColorPickerActionButtonHeight, "Back", true);
+      break;
+    case CachedTextButton::ColorApply:
+      drawButton(gfx, x, y, kColorPickerActionButtonWidth, kColorPickerActionButtonHeight, "Apply", true);
+      break;
+    default:
+      break;
+  }
 }
 
 // Draws the outer brightness ring as a filled annular sector.
 void drawOuterArc(Adafruit_GFX &gfx, int step)
 {
-  const int cx = 180;
-  const int cy = 180;
-  const int outerR = 179;
-  const int innerR = 149;
-  const int litDegrees = (step * 360 + ((kDialSteps - 1) / 2)) / (kDialSteps - 1);
+  const int clampedStep = constrain(step, 0, kDialSteps - 1);
+  const int litDegrees = (clampedStep * 360 + ((kDialSteps - 1) / 2)) / (kDialSteps - 1);
   const uint16_t arcColor = ha_client_area_arc_color();
-  const int outerR2 = outerR * outerR;
-  const int innerR2 = innerR * innerR;
 
   if (litDegrees <= 0) {
     return;
   }
 
+  if (ensureOuterArcCached(clampedStep)) {
+    const ArcSpanRow *rows = gCachedArcRows[clampedStep];
+    if (rows != nullptr) {
+      for (int row = 0; row < kArcCacheRowCount; ++row) {
+        const int y = (kArcCenterY - kArcOuterRadius) + row;
+        if (rows[row].len1 > 0) {
+          gfx.drawFastHLine(rows[row].x1, y, rows[row].len1, arcColor);
+        }
+        if (rows[row].len2 > 0) {
+          gfx.drawFastHLine(rows[row].x2, y, rows[row].len2, arcColor);
+        }
+      }
+      return;
+    }
+  }
+
+  const int outerR2 = kArcOuterRadius * kArcOuterRadius;
+  const int innerR2 = kArcInnerRadius * kArcInnerRadius;
+
   // Fill the ring as an annular sector so the arc reads as a solid band on the round display.
-  for (int y = cy - outerR; y <= cy + outerR; ++y) {
-    const int dy = y - cy;
-    for (int x = cx - outerR; x <= cx + outerR; ++x) {
-      const int dx = x - cx;
+  for (int y = kArcCenterY - kArcOuterRadius; y <= kArcCenterY + kArcOuterRadius; ++y) {
+    const int dy = y - kArcCenterY;
+    for (int x = kArcCenterX - kArcOuterRadius; x <= kArcCenterX + kArcOuterRadius; ++x) {
+      const int dx = x - kArcCenterX;
       const int radiusSquared = (dx * dx) + (dy * dy);
       if (radiusSquared < innerR2 || radiusSquared > outerR2) {
         continue;
@@ -437,8 +922,9 @@ void drawMainScreen(Adafruit_GFX &gfx)
   drawOuterArc(gfx, currentAreaBrightnessStep());
 
   const bool areaOn = controlsEnabled && currentAreaIsOn() && currentAreaBrightnessPercent() > 0;
-  drawIconButtonCircle(gfx, 180, 76, 25, controlsEnabled, areaOn);
-  drawPowerLightIcon(gfx, 180, 76, areaOn ? KNOB_DISPLAY_COLOR_BLACK : (controlsEnabled ? KNOB_DISPLAY_COLOR_WHITE : KNOB_DISPLAY_COLOR_GREY));
+  drawCachedIconButton(gfx, 180, 76,
+                       !controlsEnabled ? CachedIconButton::PowerDisabled :
+                       (areaOn ? CachedIconButton::PowerOn : CachedIconButton::PowerOff));
 
   const String areaLabel = currentAreaName().substring(0, 18);
   drawCenteredText(gfx, areaLabel, 180, 136, areaTitleTextSize(gfx, areaLabel), controlsEnabled ? KNOB_DISPLAY_COLOR_WHITE : KNOB_DISPLAY_COLOR_GREY);
@@ -449,37 +935,40 @@ void drawMainScreen(Adafruit_GFX &gfx)
     drawCenteredText(gfx, controlsEnabled ? String(currentAreaBrightnessPercent()) + "%" : String("Waiting..."), 180, 194, controlsEnabled ? 3 : 2, controlsEnabled ? KNOB_DISPLAY_COLOR_WHITE : KNOB_DISPLAY_COLOR_GREY);
   }
 
-  drawIconButtonCircle(gfx, 112, 266, 25, controlsEnabled, false);
-  drawHouseIcon(gfx, 112, 266, controlsEnabled ? KNOB_DISPLAY_COLOR_WHITE : KNOB_DISPLAY_COLOR_GREY);
+  drawCachedIconButton(gfx, 112, 266,
+                       controlsEnabled ? CachedIconButton::HouseEnabled : CachedIconButton::HouseDisabled);
 
-  drawColorWheelButton(gfx, 180, 266, 25, ha_client_area_supports_color());
+  drawCachedIconButton(gfx, 180, 266,
+                       ha_client_area_supports_color() ? CachedIconButton::ColorEnabled : CachedIconButton::ColorDisabled);
 
-  drawIconButtonCircle(gfx, 248, 266, 25, ha_client_area_supports_color_temp(), false);
-  drawCandleIcon(gfx, 248, 266, ha_client_area_supports_color_temp() ? KNOB_DISPLAY_COLOR_WHITE : KNOB_DISPLAY_COLOR_GREY);
+  drawCachedIconButton(gfx, 248, 266,
+                       ha_client_area_supports_color_temp() ? CachedIconButton::CandleEnabled : CachedIconButton::CandleDisabled);
 }
 
 // Draws the full-screen RGB picker and its transient action buttons.
 void drawColorPickerScreen(Adafruit_GFX &gfx)
 {
-  constexpr int kCenterX = 180;
-  constexpr int kCenterY = 176;
-  constexpr int kRadius = 144;
-  const int radiusSquared = kRadius * kRadius;
+  if (ensureColorPickerCached()) {
+    knob_display_blit_rgb565(kColorPickerBitmapX, kColorPickerBitmapY,
+                             kColorPickerBitmapSize, kColorPickerBitmapSize,
+                             gCachedColorPickerBitmap);
+  } else {
+    const int radiusSquared = kColorPickerRadius * kColorPickerRadius;
+    for (int y = kColorPickerBitmapY; y <= (kColorPickerBitmapY + (kColorPickerBitmapSize - 1)); ++y) {
+      for (int x = kColorPickerBitmapX; x <= (kColorPickerBitmapX + (kColorPickerBitmapSize - 1)); ++x) {
+        const int dx = x - kColorPickerCenterX;
+        const int dy = y - kColorPickerCenterY;
+        const int distanceSquared = (dx * dx) + (dy * dy);
+        if (distanceSquared > radiusSquared) {
+          continue;
+        }
 
-  for (int y = kCenterY - kRadius; y <= kCenterY + kRadius; ++y) {
-    for (int x = kCenterX - kRadius; x <= kCenterX + kRadius; ++x) {
-      const int dx = x - kCenterX;
-      const int dy = y - kCenterY;
-      const int distanceSquared = (dx * dx) + (dy * dy);
-      if (distanceSquared > radiusSquared) {
-        continue;
+        uint8_t red = 255;
+        uint8_t green = 255;
+        uint8_t blue = 255;
+        pickerColorFromPoint(x, y, &red, &green, &blue);
+        gfx.drawPixel(x, y, rgb888To565(red, green, blue));
       }
-
-      uint8_t red = 255;
-      uint8_t green = 255;
-      uint8_t blue = 255;
-      pickerColorFromPoint(x, y, &red, &green, &blue);
-      gfx.drawPixel(x, y, rgb888To565(red, green, blue));
     }
   }
 
@@ -487,10 +976,9 @@ void drawColorPickerScreen(Adafruit_GFX &gfx)
   gfx.drawCircle(gColorPickerX, gColorPickerY, 8, KNOB_DISPLAY_COLOR_WHITE);
   gfx.drawCircle(gColorPickerX, gColorPickerY, 9, KNOB_DISPLAY_COLOR_BLACK);
 
-  drawButton(gfx, 286, 18, 40, 32, "X", true);
-
   if (gColorConfirmVisible) {
-    drawButton(gfx, 108, 304, 144, 40, "Confirm", true);
+    drawCachedTextButton(gfx, kColorPickerExitButtonX, kColorPickerActionButtonsY, CachedTextButton::ColorExit);
+    drawCachedTextButton(gfx, kColorPickerConfirmButtonX, kColorPickerActionButtonsY, CachedTextButton::ColorApply);
   }
 }
 
@@ -506,8 +994,8 @@ void drawAreaListScreen(Adafruit_GFX &gfx)
   const bool canScrollUp = gAreaListOffset > 0;
   const bool canScrollDown = (gAreaListOffset + kVisibleAreaRows) < areaCount;
 
-  drawButton(gfx, 44, 56, 56, 36, "^", canScrollUp);
-  drawButton(gfx, 260, 56, 56, 36, "v", canScrollDown);
+  drawCachedTextButton(gfx, 44, 56, canScrollUp ? CachedTextButton::UpEnabled : CachedTextButton::UpDisabled);
+  drawCachedTextButton(gfx, 260, 56, canScrollDown ? CachedTextButton::DownEnabled : CachedTextButton::DownDisabled);
 
   for (size_t row = 0; row < kVisibleAreaRows; ++row) {
     const size_t areaIndex = gAreaListOffset + row;
@@ -529,7 +1017,7 @@ void drawAreaListScreen(Adafruit_GFX &gfx)
     gfx.print(ha_client_area(areaIndex).name.substring(0, 18));
   }
 
-  drawButton(gfx, 108, 270, 144, 40, "Back", true);
+  drawCachedTextButton(gfx, 108, 270, CachedTextButton::Back);
 }
 
 // Returns true when a touch point falls within a rectangle.
@@ -711,23 +1199,25 @@ void handleTouch()
       return;
     }
 
-    if (pointInRect(x, y, 286, 18, 40, 32)) {
-        if (!gTouchWasDown) {
-          knob_haptics_tick();
-          gScreenMode = ScreenMode::Main;
-          gColorConfirmVisible = false;
-          requestRender();
-        }
+    if (gColorConfirmVisible && pointInRect(x, y, kColorPickerExitButtonX, kColorPickerActionButtonsY,
+                                            kColorPickerActionButtonWidth, kColorPickerActionButtonHeight)) {
+      if (!gTouchWasDown) {
+        knob_haptics_tick();
+        gScreenMode = ScreenMode::Main;
+        gColorConfirmVisible = false;
+        requestRender();
+      }
       gTouchWasDown = true;
       return;
     }
 
-    if (gColorConfirmVisible && pointInRect(x, y, 108, 304, 144, 40)) {
+    if (gColorConfirmVisible && pointInRect(x, y, kColorPickerConfirmButtonX, kColorPickerActionButtonsY,
+                                            kColorPickerActionButtonWidth, kColorPickerActionButtonHeight)) {
       if (!gTouchWasDown) {
         knob_haptics_tick();
         if (ha_client_set_area_rgb_color(gPickerRed, gPickerGreen, gPickerBlue, currentAreaBrightnessPercent())) {
-            USBSerial.printf("[ha] rgb confirm area=%s rgb=(%u,%u,%u)\n",
-                             ha_client_selected_area_id().c_str(), gPickerRed, gPickerGreen, gPickerBlue);
+            debugPrintf("[ha] rgb confirm area=%s rgb=(%u,%u,%u)\n",
+                        ha_client_selected_area_id().c_str(), gPickerRed, gPickerGreen, gPickerBlue);
         }
         gScreenMode = ScreenMode::Main;
         gColorConfirmVisible = false;
@@ -737,7 +1227,7 @@ void handleTouch()
       return;
     }
 
-    if (gColorConfirmVisible && y >= 296) {
+    if (gColorConfirmVisible && y >= kColorPickerActionButtonsY) {
       gTouchWasDown = true;
       return;
     }
@@ -798,8 +1288,8 @@ void handleTouch()
         if (ha_client_set_area_candle_mode(candleBrightness)) {
           gCurrentBrightnessStep = brightnessPercentToStep(candleBrightness);
           gLastNonZeroBrightnessStep = max(1, gCurrentBrightnessStep);
-          USBSerial.printf("[ha] candle mode area=%s brightness_pct=%d\n",
-                           ha_client_selected_area_id().c_str(), candleBrightness);
+          debugPrintf("[ha] candle mode area=%s brightness_pct=%d\n",
+                      ha_client_selected_area_id().c_str(), candleBrightness);
         }
         requestRender();
       }
@@ -814,15 +1304,15 @@ void handleTouch()
         if (currentAreaIsOn() && currentAreaBrightnessPercent() > 0) {
           if (ha_client_turn_area_off()) {
             gCurrentBrightnessStep = 0;
-            USBSerial.printf("[ha] light.turn_off area=%s\n", ha_client_selected_area_id().c_str());
+            debugPrintf("[ha] light.turn_off area=%s\n", ha_client_selected_area_id().c_str());
           }
         } else {
           const int restoreStep = max(1, gLastNonZeroBrightnessStep);
           const int brightness = stepToBrightnessPercent(restoreStep);
           if (ha_client_turn_area_on(brightness)) {
             gCurrentBrightnessStep = restoreStep;
-            USBSerial.printf("[ha] light.turn_on area=%s brightness_pct=%d restored\n",
-                             ha_client_selected_area_id().c_str(), brightness);
+            debugPrintf("[ha] light.turn_on area=%s brightness_pct=%d restored\n",
+                        ha_client_selected_area_id().c_str(), brightness);
           }
         }
       } else {
@@ -907,11 +1397,11 @@ void encoderTask(void *arg) {
       if (ha_client_light_count() > 0) {
         // Brightness is applied to the selected area as a grouped HA command.
         if (ha_client_set_area_brightness_percent(brightness)) {
-          USBSerial.printf("[ha] light.turn_on area=%s brightness_pct=%d step=%d/%d\n",
-                           ha_client_selected_area_id().c_str(), brightness, step, kDialSteps - 1);
+          debugPrintf("[ha] light.turn_on area=%s brightness_pct=%d step=%d/%d\n",
+                      ha_client_selected_area_id().c_str(), brightness, step, kDialSteps - 1);
         } else {
-          USBSerial.printf("[ha] brightness send failed area=%s brightness_pct=%d\n",
-                           ha_client_selected_area_id().c_str(), brightness);
+          debugPrintf("[ha] brightness send failed area=%s brightness_pct=%d\n",
+                      ha_client_selected_area_id().c_str(), brightness);
         }
       } else {
         gFallbackLights[gSelectedLight].brightness = brightness;
@@ -927,24 +1417,24 @@ void encoderTask(void *arg) {
 
 // Initializes USB serial, input devices, HA client, tasks, and persisted area selection.
 void setup() {
-  USBSerial.begin(115200);
-  delay(200);
+  debugSerialBegin(115200);
+  delay(0);
   EEPROM.begin(kEepromSize);
   loadSelectedAreaFromEeprom();
 
-  USBSerial.println();
-  USBSerial.println("ESP32 Home Assistant Knob");
-  USBSerial.println("USB encoder bring-up starting...");
+  debugPrintln();
+  debugPrintln("ESP32 Home Assistant Knob");
+  debugPrintln("USB encoder bring-up starting...");
 
   gKnobEvents = xEventGroupCreate();
   if (gKnobEvents == nullptr) {
-    USBSerial.println("Failed to create knob event group");
+    debugPrintln("Failed to create knob event group");
     return;
   }
 
   xTaskCreatePinnedToCore(renderTask, "renderTask", 8192, nullptr, 1, &gRenderTaskHandle, 1);
   if (gRenderTaskHandle == nullptr) {
-    USBSerial.println("Failed to create render task");
+    debugPrintln("Failed to create render task");
     return;
   }
 
@@ -955,21 +1445,21 @@ void setup() {
 
   gKnob = iot_knob_create(&config);
   if (gKnob == nullptr) {
-    USBSerial.println("Failed to create knob driver");
+    debugPrintln("Failed to create knob driver");
     return;
   }
 
   if (iot_knob_register_cb(gKnob, KNOB_LEFT, onKnobLeft, nullptr) != ESP_OK ||
       iot_knob_register_cb(gKnob, KNOB_RIGHT, onKnobRight, nullptr) != ESP_OK) {
-    USBSerial.println("Failed to register knob callbacks");
+    debugPrintln("Failed to register knob callbacks");
     return;
   }
 
   if (!knob_haptics_begin()) {
-    USBSerial.println("Haptics init failed");
-    USBSerial.println(knob_haptics_last_error());
+    debugPrintln("Haptics init failed");
+    debugPrintln(knob_haptics_last_error());
   } else {
-    USBSerial.println("Haptics ready");
+    debugPrintln("Haptics ready");
   }
 
   ha_client_begin();
@@ -985,9 +1475,9 @@ void loop() {
   if (!gDisplayInitAttempted && WiFi.status() == WL_CONNECTED) {
     gDisplayInitAttempted = true;
     if (!knob_display_begin()) {
-      USBSerial.println("Display init failed");
+      debugPrintln("Display init failed");
     } else {
-      USBSerial.println("Display ready");
+      debugPrintln("Display ready");
       requestRender();
     }
   }
@@ -1032,5 +1522,5 @@ void loop() {
     gLastBacklightPercent = backlightPercent;
     knob_display_set_backlight_percent(static_cast<uint8_t>(backlightPercent));
   }
-  delay(100);
+  delay(0);
 }

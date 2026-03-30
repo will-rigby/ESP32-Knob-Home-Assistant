@@ -27,3 +27,7 @@
 #ifndef HA_USE_SSL
 #define HA_USE_SSL 0
 #endif
+
+#ifndef HA_ENABLE_USB_SERIAL_DEBUG
+#define HA_ENABLE_USB_SERIAL_DEBUG 1
+#endif
