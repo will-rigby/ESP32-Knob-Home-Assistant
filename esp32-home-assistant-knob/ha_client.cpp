@@ -15,6 +15,8 @@ namespace {
 constexpr size_t kMaxAreas = 16;
 constexpr size_t kMaxLights = 12;
 constexpr size_t kMaxTemperatureEntities = 8;
+constexpr uint16_t kDefaultMinColorTempKelvin = 2200;
+constexpr uint16_t kDefaultMaxColorTempKelvin = 6500;
 constexpr unsigned long kLocalOverrideWindowMs = 10000;
 constexpr unsigned long kReconnectIntervalMs = 5000;
 constexpr unsigned long kRefreshIntervalMs = 30000;
@@ -56,6 +58,82 @@ int findLightIndexByEntityId(const String &entityId);
 void updateLightFromState(HALightState &light, JsonObjectConst state);
 void updateTemperatureFromState(const String &entityId, JsonObjectConst state);
 void beginLocalOverrideWindow();
+
+// Converts Home Assistant mired values into kelvin for a consistent UI model.
+uint16_t miredsToKelvin(int mireds)
+{
+    if (mireds <= 0) {
+        return 0;
+    }
+    return static_cast<uint16_t>((1000000UL + static_cast<unsigned long>(mireds / 2)) / static_cast<unsigned long>(mireds));
+}
+
+// Keeps reported or selected kelvin values within a valid min/max range.
+uint16_t clampKelvinToRange(uint16_t kelvin, uint16_t minKelvin, uint16_t maxKelvin)
+{
+    if (minKelvin == 0 || maxKelvin == 0) {
+        return kelvin;
+    }
+    if (minKelvin > maxKelvin) {
+        const uint16_t swapValue = minKelvin;
+        minKelvin = maxKelvin;
+        maxKelvin = swapValue;
+    }
+    return static_cast<uint16_t>(constrain(kelvin, minKelvin, maxKelvin));
+}
+
+// Tries Home Assistant's kelvin or mired attributes and falls back to project defaults.
+void readColorTempRangeKelvin(JsonObjectConst attributes, uint16_t *minKelvin, uint16_t *maxKelvin)
+{
+    uint16_t parsedMinKelvin = 0;
+    uint16_t parsedMaxKelvin = 0;
+
+    if (attributes["min_color_temp_kelvin"].is<int>()) {
+        parsedMinKelvin = static_cast<uint16_t>(max(attributes["min_color_temp_kelvin"].as<int>(), 1));
+    }
+    if (attributes["max_color_temp_kelvin"].is<int>()) {
+        parsedMaxKelvin = static_cast<uint16_t>(max(attributes["max_color_temp_kelvin"].as<int>(), 1));
+    }
+
+    if ((parsedMinKelvin == 0 || parsedMaxKelvin == 0) &&
+        attributes["min_mireds"].is<int>() && attributes["max_mireds"].is<int>()) {
+        const int minMireds = attributes["min_mireds"].as<int>();
+        const int maxMireds = attributes["max_mireds"].as<int>();
+        if (minMireds > 0) {
+            parsedMaxKelvin = miredsToKelvin(minMireds);
+        }
+        if (maxMireds > 0) {
+            parsedMinKelvin = miredsToKelvin(maxMireds);
+        }
+    }
+
+    if (parsedMinKelvin == 0) {
+        parsedMinKelvin = kDefaultMinColorTempKelvin;
+    }
+    if (parsedMaxKelvin == 0) {
+        parsedMaxKelvin = kDefaultMaxColorTempKelvin;
+    }
+    if (parsedMinKelvin > parsedMaxKelvin) {
+        const uint16_t swapValue = parsedMinKelvin;
+        parsedMinKelvin = parsedMaxKelvin;
+        parsedMaxKelvin = swapValue;
+    }
+
+    *minKelvin = parsedMinKelvin;
+    *maxKelvin = parsedMaxKelvin;
+}
+
+// Reads the current color temperature in kelvin regardless of HA attribute format.
+uint16_t readCurrentColorTempKelvin(JsonObjectConst attributes)
+{
+    if (attributes["color_temp_kelvin"].is<int>()) {
+        return static_cast<uint16_t>(max(attributes["color_temp_kelvin"].as<int>(), 1));
+    }
+    if (attributes["color_temp"].is<int>()) {
+        return miredsToKelvin(attributes["color_temp"].as<int>());
+    }
+    return 0;
+}
 
 // Returns true when a config value still contains its placeholder text.
 bool hasPlaceholder(const char *value)
@@ -465,6 +543,73 @@ bool lightSupportsColorTempModes(JsonVariantConst colorModes)
     return false;
 }
 
+// Returns true when the current state payload indicates direct color control even if supported_color_modes is missing.
+bool lightStateIndicatesColorSupport(JsonObjectConst attributes)
+{
+    const char *colorMode = attributes["color_mode"];
+    if (colorMode != nullptr) {
+        const String mode = colorMode;
+        if (mode == "rgb" || mode == "rgbw" || mode == "rgbww" || mode == "hs" || mode == "xy") {
+            return true;
+        }
+    }
+
+    const JsonArrayConst rgbColor = attributes["rgb_color"].as<JsonArrayConst>();
+    if (!rgbColor.isNull() && rgbColor.size() >= 3) {
+        return true;
+    }
+
+    const JsonArrayConst hsColor = attributes["hs_color"].as<JsonArrayConst>();
+    if (!hsColor.isNull() && hsColor.size() >= 2) {
+        return true;
+    }
+
+    const JsonArrayConst xyColor = attributes["xy_color"].as<JsonArrayConst>();
+    if (!xyColor.isNull() && xyColor.size() >= 2) {
+        return true;
+    }
+
+    return false;
+}
+
+// Returns true when the current state payload indicates white temperature control even if supported_color_modes is missing.
+bool lightStateIndicatesColorTempSupport(JsonObjectConst attributes)
+{
+    const char *colorMode = attributes["color_mode"];
+    if (colorMode != nullptr && String(colorMode) == "color_temp") {
+        return true;
+    }
+
+    return attributes["color_temp_kelvin"].is<int>() ||
+           attributes["color_temp"].is<int>() ||
+           attributes["min_color_temp_kelvin"].is<int>() ||
+           attributes["max_color_temp_kelvin"].is<int>() ||
+           (attributes["min_mireds"].is<int>() && attributes["max_mireds"].is<int>());
+}
+
+// Returns true when the payload contains enough information to intentionally update RGB capability.
+bool lightStateHasExplicitColorSupportInfo(JsonObjectConst attributes)
+{
+    return attributes["supported_color_modes"].is<JsonArrayConst>() ||
+           attributes["color_mode"].is<const char *>() ||
+           attributes["rgb_color"].is<JsonArrayConst>() ||
+           attributes["hs_color"].is<JsonArrayConst>() ||
+           attributes["xy_color"].is<JsonArrayConst>();
+}
+
+// Returns true when the payload contains enough information to intentionally update white-temp capability.
+bool lightStateHasExplicitColorTempSupportInfo(JsonObjectConst attributes)
+{
+    return attributes["supported_color_modes"].is<JsonArrayConst>() ||
+           attributes["color_mode"].is<const char *>() ||
+           attributes["color_temp_kelvin"].is<int>() ||
+           attributes["color_temp"].is<int>() ||
+           attributes["min_color_temp_kelvin"].is<int>() ||
+           attributes["max_color_temp_kelvin"].is<int>() ||
+           attributes["min_mireds"].is<int>() ||
+           attributes["max_mireds"].is<int>();
+}
+
 // Packs 8-bit RGB values into RGB565 for the UI arc color.
 uint16_t rgb888To565(uint8_t red, uint8_t green, uint8_t blue)
 {
@@ -486,6 +631,9 @@ void updateLightFromState(HALightState &light, JsonObjectConst state)
 
     if (!light.isAvailable) {
         light.brightnessPercent = 0;
+        light.colorTempKelvin = 0;
+        light.minColorTempKelvin = 0;
+        light.maxColorTempKelvin = 0;
         light.supportsColor = false;
         light.supportsColorTemp = false;
         return;
@@ -498,11 +646,30 @@ void updateLightFromState(HALightState &light, JsonObjectConst state)
         light.brightnessPercent = light.isOn ? 100 : 0;
     }
 
-    light.supportsColor = lightSupportsColorModes(state["attributes"]["supported_color_modes"]);
-    light.supportsColorTemp = lightSupportsColorModes(state["attributes"]["supported_color_modes"]) ||
-                              lightSupportsColorTempModes(state["attributes"]["supported_color_modes"]);
+    const JsonObjectConst attributes = state["attributes"].as<JsonObjectConst>();
+    if (lightStateHasExplicitColorSupportInfo(attributes)) {
+        light.supportsColor = lightSupportsColorModes(attributes["supported_color_modes"]) ||
+                              lightStateIndicatesColorSupport(attributes);
+    }
+    if (lightStateHasExplicitColorTempSupportInfo(attributes)) {
+        light.supportsColorTemp = lightSupportsColorTempModes(attributes["supported_color_modes"]) ||
+                                  lightStateIndicatesColorTempSupport(attributes);
+    }
 
-    JsonArrayConst rgbColor = state["attributes"]["rgb_color"].as<JsonArrayConst>();
+    light.colorTempKelvin = 0;
+    light.minColorTempKelvin = 0;
+    light.maxColorTempKelvin = 0;
+    if (light.supportsColorTemp) {
+        readColorTempRangeKelvin(attributes, &light.minColorTempKelvin, &light.maxColorTempKelvin);
+        const uint16_t currentKelvin = readCurrentColorTempKelvin(attributes);
+        if (currentKelvin != 0) {
+            light.colorTempKelvin = clampKelvinToRange(currentKelvin, light.minColorTempKelvin, light.maxColorTempKelvin);
+        } else {
+            light.colorTempKelvin = static_cast<uint16_t>((light.minColorTempKelvin + light.maxColorTempKelvin) / 2);
+        }
+    }
+
+    JsonArrayConst rgbColor = attributes["rgb_color"].as<JsonArrayConst>();
     if (!rgbColor.isNull() && rgbColor.size() >= 3) {
         light.red = static_cast<uint8_t>(rgbColor[0].as<int>());
         light.green = static_cast<uint8_t>(rgbColor[1].as<int>());
@@ -636,6 +803,9 @@ void handleExtractResult(JsonDocument &doc)
         light.isOn = false;
         light.supportsColor = false;
         light.supportsColorTemp = false;
+        light.colorTempKelvin = 0;
+        light.minColorTempKelvin = 0;
+        light.maxColorTempKelvin = 0;
         light.valid = true;
     }
 
@@ -1128,6 +1298,48 @@ HARgbColor ha_client_area_rgb_color()
     return color;
 }
 
+// Returns the average area white temperature and the widest supported kelvin range.
+HAWhiteTemperature ha_client_area_white_temperature()
+{
+    HAWhiteTemperature whiteTemperature = {0, kDefaultMinColorTempKelvin, kDefaultMaxColorTempKelvin, false};
+    uint32_t kelvinSum = 0;
+    uint16_t minKelvin = 0;
+    uint16_t maxKelvin = 0;
+    size_t colorTempLightCount = 0;
+
+    for (size_t i = 0; i < gLightCount; ++i) {
+        if (!gLights[i].isAvailable || !gLights[i].supportsColorTemp) {
+            continue;
+        }
+
+        const uint16_t lightMinKelvin = gLights[i].minColorTempKelvin != 0 ? gLights[i].minColorTempKelvin : kDefaultMinColorTempKelvin;
+        const uint16_t lightMaxKelvin = gLights[i].maxColorTempKelvin != 0 ? gLights[i].maxColorTempKelvin : kDefaultMaxColorTempKelvin;
+    minKelvin = minKelvin == 0 ? lightMinKelvin : max(minKelvin, lightMinKelvin);
+    maxKelvin = maxKelvin == 0 ? lightMaxKelvin : min(maxKelvin, lightMaxKelvin);
+
+        const uint16_t lightKelvin = gLights[i].colorTempKelvin != 0
+            ? gLights[i].colorTempKelvin
+            : static_cast<uint16_t>((lightMinKelvin + lightMaxKelvin) / 2);
+        kelvinSum += lightKelvin;
+        ++colorTempLightCount;
+    }
+
+    if (colorTempLightCount == 0) {
+        return whiteTemperature;
+    }
+
+    whiteTemperature.kelvin = static_cast<uint16_t>(kelvinSum / colorTempLightCount);
+    whiteTemperature.minKelvin = minKelvin != 0 ? minKelvin : kDefaultMinColorTempKelvin;
+    whiteTemperature.maxKelvin = maxKelvin != 0 ? maxKelvin : kDefaultMaxColorTempKelvin;
+    if (whiteTemperature.minKelvin > whiteTemperature.maxKelvin) {
+        whiteTemperature.minKelvin = kDefaultMinColorTempKelvin;
+        whiteTemperature.maxKelvin = kDefaultMaxColorTempKelvin;
+    }
+    whiteTemperature.kelvin = clampKelvinToRange(whiteTemperature.kelvin, whiteTemperature.minKelvin, whiteTemperature.maxKelvin);
+    whiteTemperature.valid = true;
+    return whiteTemperature;
+}
+
 // Returns whether the selected area currently has a temperature reading.
 bool ha_client_has_temperature()
 {
@@ -1309,5 +1521,45 @@ bool ha_client_set_area_rgb_color(uint8_t red, uint8_t green, uint8_t blue, int 
         }
     }
     gStatus = "RGB updated";
+    return true;
+}
+
+// Applies a white temperature in kelvin to all color-temperature capable lights in the selected area.
+bool ha_client_set_area_color_temp_kelvin(uint16_t kelvin, int brightnessPercent)
+{
+    if (!gAuthenticated || !selectedAreaAvailable()) {
+        return false;
+    }
+
+    const HAWhiteTemperature areaWhiteTemperature = ha_client_area_white_temperature();
+    const uint16_t minKelvin = areaWhiteTemperature.valid ? areaWhiteTemperature.minKelvin : kDefaultMinColorTempKelvin;
+    const uint16_t maxKelvin = areaWhiteTemperature.valid ? areaWhiteTemperature.maxKelvin : kDefaultMaxColorTempKelvin;
+    const uint16_t clampedKelvin = clampKelvinToRange(kelvin, minKelvin, maxKelvin);
+    const int clampedBrightness = brightnessPercent >= 0 ? constrain(brightnessPercent, 0, 100) : max(1, ha_client_area_brightness_percent());
+
+    StaticJsonDocument<448> doc;
+    doc["id"] = nextMessageId();
+    doc["type"] = "call_service";
+    doc["domain"] = "light";
+    doc["service"] = "turn_on";
+    JsonObject target = doc["target"].to<JsonObject>();
+    JsonArray areas = target["area_id"].to<JsonArray>();
+    areas.add(gAreas[gSelectedAreaIndex].areaId);
+    JsonObject serviceData = doc["service_data"].to<JsonObject>();
+    serviceData["brightness_pct"] = clampedBrightness;
+    serviceData["color_temp_kelvin"] = clampedKelvin;
+    sendJson(doc);
+    beginLocalOverrideWindow();
+
+    for (size_t i = 0; i < gLightCount; ++i) {
+        gLights[i].brightnessPercent = clampedBrightness;
+        gLights[i].isOn = true;
+        if (gLights[i].supportsColorTemp) {
+            const uint16_t lightMinKelvin = gLights[i].minColorTempKelvin != 0 ? gLights[i].minColorTempKelvin : minKelvin;
+            const uint16_t lightMaxKelvin = gLights[i].maxColorTempKelvin != 0 ? gLights[i].maxColorTempKelvin : maxKelvin;
+            gLights[i].colorTempKelvin = clampKelvinToRange(clampedKelvin, lightMinKelvin, lightMaxKelvin);
+        }
+    }
+    gStatus = "White temperature updated";
     return true;
 }

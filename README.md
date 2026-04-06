@@ -226,6 +226,7 @@ Recommended Arduino setup:
 
 - the main screen arc color follows the current room RGB color when available
 - otherwise it falls back to warm amber
+- the color picker now includes a `White` toggle for color-temperature-capable lights, with the same delayed `Apply` / `Back` flow as the RGB wheel
 
 ## Serial Logging
 

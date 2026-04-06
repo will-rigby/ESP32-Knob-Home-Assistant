@@ -30,6 +30,11 @@ enum class ScreenMode {
   ColorPicker,
 };
 
+enum class ColorPickerMode {
+  RgbWheel,
+  WhiteTemperature,
+};
+
 enum class CachedIconButton {
   PowerOn,
   PowerOff,
@@ -94,6 +99,7 @@ size_t gAreaListOffset = 0;
 int gCurrentBrightnessStep = 0;
 int gLastNonZeroBrightnessStep = kDialSteps / 2;
 ScreenMode gScreenMode = ScreenMode::Main;
+ColorPickerMode gColorPickerMode = ColorPickerMode::RgbWheel;
 bool gTouchWasDown = false;
 bool gDisplayInitAttempted = false;
 int gLastBacklightPercent = -1;
@@ -104,6 +110,9 @@ uint16_t gColorPickerY = 180;
 uint8_t gPickerRed = 255;
 uint8_t gPickerGreen = 0;
 uint8_t gPickerBlue = 0;
+uint16_t gWhitePickerKelvin = 4000;
+uint16_t gWhitePickerMinKelvin = 2200;
+uint16_t gWhitePickerMaxKelvin = 6500;
 unsigned long gLastColorTouchMs = 0;
 
 constexpr EventBits_t kEventLeft = 1 << 0;
@@ -115,6 +124,10 @@ constexpr int kArcInnerRadius = 149;
 constexpr int kArcCacheRowCount = (kArcOuterRadius * 2) + 1;
 constexpr int kMainButtonRadius = 25;
 constexpr int kMainButtonBitmapSize = (kMainButtonRadius * 2) + 1;
+constexpr int kPowerButtonRadius = 35;
+constexpr int kPowerButtonTopY = 51;
+constexpr int kPowerButtonCenterX = 180;
+constexpr int kPowerButtonCenterY = kPowerButtonTopY + kPowerButtonRadius;
 constexpr int kColorPickerCenterX = 180;
 constexpr int kColorPickerCenterY = 176;
 constexpr int kColorPickerRadius = 144;
@@ -126,6 +139,19 @@ constexpr int kColorPickerActionButtonHeight = 40;
 constexpr int kColorPickerExitButtonX = 88;
 constexpr int kColorPickerConfirmButtonX = 188;
 constexpr int kColorPickerActionButtonsY = 288;
+constexpr int kColorModeToggleY = 18;
+constexpr int kColorModeToggleWidth = 96;
+constexpr int kColorModeToggleHeight = 30;
+constexpr int kColorModeToggleColorX = 72;
+constexpr int kColorModeToggleWhiteX = 192;
+constexpr int kColorModeToggleTouchPadding = 10;
+constexpr int kWhiteSliderX = 68;
+constexpr int kWhiteSliderY = 174;
+constexpr int kWhiteSliderWidth = 224;
+constexpr int kWhiteSliderHeight = 20;
+constexpr int kWhiteSliderTouchPadding = 18;
+constexpr int kColorPickerActionButtonTouchPadding = 16;
+constexpr int kMainScreenButtonTouchPadding = 8;
 
 ArcSpanRow *gCachedArcRows[kDialSteps] = {};
 uint16_t *gCachedColorPickerBitmap = nullptr;
@@ -188,7 +214,10 @@ void drawIconButtonCircle(Adafruit_GFX &gfx, int cx, int cy, int radius, bool en
 void drawHouseIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
 void drawCandleIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
 void drawPowerLightIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
+void drawLargePowerLightIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
 void drawColorWheelButton(Adafruit_GFX &gfx, int cx, int cy, int radius, bool enabled);
+void drawColorPickerModeButton(Adafruit_GFX &gfx, int x, int y, int width, int height, const char *label, bool selected);
+void drawWhiteTemperatureSlider(Adafruit_GFX &gfx);
 GFXcanvas16 *createButtonCacheCanvas(uint16_t width, uint16_t height);
 bool ensureOuterArcCached(int step);
 bool ensureColorPickerCached();
@@ -197,12 +226,16 @@ bool ensureTextButtonCached(CachedTextButton button);
 void drawCachedIconButton(Adafruit_GFX &gfx, int centerX, int centerY, CachedIconButton button);
 void drawCachedTextButton(Adafruit_GFX &gfx, int x, int y, CachedTextButton button);
 bool pointInCircle(uint16_t x, uint16_t y, int cx, int cy, int radius);
+bool pointInExpandedRect(uint16_t x, uint16_t y, int rx, int ry, int rw, int rh, int padding);
 void drawCenteredText(Adafruit_GFX &gfx, const String &text, int centerX, int baselineY, uint8_t textSize, uint16_t color);
 uint16_t temperatureTextColor(float temperatureC);
 uint8_t areaTitleTextSize(Adafruit_GFX &gfx, const String &text);
 uint16_t hueToRgb565(float hueDegrees);
 uint16_t rgb888To565(uint8_t red, uint8_t green, uint8_t blue);
 void pickerColorFromPoint(int x, int y, uint8_t *red, uint8_t *green, uint8_t *blue);
+uint16_t whiteTemperatureColor565(uint16_t kelvin, uint16_t minKelvin, uint16_t maxKelvin);
+uint16_t whiteTemperatureKelvinFromSliderX(int x);
+int whiteTemperatureSliderXFromKelvin(uint16_t kelvin);
 bool clampPointToColorWheel(uint16_t *x, uint16_t *y);
 void enterColorPicker();
 void handleTouch();
@@ -888,6 +921,15 @@ void drawPowerLightIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color)
   gfx.drawRect(cx - 3, cy + 6, 6, 6, color);
 }
 
+// Draws a scaled-up power icon for the larger main on/off button.
+void drawLargePowerLightIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color)
+{
+  gfx.drawCircle(cx, cy - 3, 13, color);
+  gfx.drawCircle(cx, cy - 3, 12, color);
+  gfx.drawRect(cx - 6, cy + 8, 12, 10, color);
+  gfx.drawRect(cx - 5, cy + 8, 10, 9, color);
+}
+
 // Draws the color button as a compact hue wheel inside the circular button frame.
 void drawColorWheelButton(Adafruit_GFX &gfx, int cx, int cy, int radius, bool enabled)
 {
@@ -922,9 +964,11 @@ void drawMainScreen(Adafruit_GFX &gfx)
   drawOuterArc(gfx, currentAreaBrightnessStep());
 
   const bool areaOn = controlsEnabled && currentAreaIsOn() && currentAreaBrightnessPercent() > 0;
-  drawCachedIconButton(gfx, 180, 76,
-                       !controlsEnabled ? CachedIconButton::PowerDisabled :
-                       (areaOn ? CachedIconButton::PowerOn : CachedIconButton::PowerOff));
+  drawIconButtonCircle(gfx, kPowerButtonCenterX, kPowerButtonCenterY, kPowerButtonRadius,
+                       controlsEnabled, areaOn && controlsEnabled);
+  drawLargePowerLightIcon(gfx, kPowerButtonCenterX, kPowerButtonCenterY,
+                          !controlsEnabled ? KNOB_DISPLAY_COLOR_GREY :
+                          (areaOn ? KNOB_DISPLAY_COLOR_BLACK : KNOB_DISPLAY_COLOR_WHITE));
 
   const String areaLabel = currentAreaName().substring(0, 18);
   drawCenteredText(gfx, areaLabel, 180, 136, areaTitleTextSize(gfx, areaLabel), controlsEnabled ? KNOB_DISPLAY_COLOR_WHITE : KNOB_DISPLAY_COLOR_GREY);
@@ -948,33 +992,51 @@ void drawMainScreen(Adafruit_GFX &gfx)
 // Draws the full-screen RGB picker and its transient action buttons.
 void drawColorPickerScreen(Adafruit_GFX &gfx)
 {
-  if (ensureColorPickerCached()) {
-    knob_display_blit_rgb565(kColorPickerBitmapX, kColorPickerBitmapY,
-                             kColorPickerBitmapSize, kColorPickerBitmapSize,
-                             gCachedColorPickerBitmap);
-  } else {
-    const int radiusSquared = kColorPickerRadius * kColorPickerRadius;
-    for (int y = kColorPickerBitmapY; y <= (kColorPickerBitmapY + (kColorPickerBitmapSize - 1)); ++y) {
-      for (int x = kColorPickerBitmapX; x <= (kColorPickerBitmapX + (kColorPickerBitmapSize - 1)); ++x) {
-        const int dx = x - kColorPickerCenterX;
-        const int dy = y - kColorPickerCenterY;
-        const int distanceSquared = (dx * dx) + (dy * dy);
-        if (distanceSquared > radiusSquared) {
-          continue;
-        }
-
-        uint8_t red = 255;
-        uint8_t green = 255;
-        uint8_t blue = 255;
-        pickerColorFromPoint(x, y, &red, &green, &blue);
-        gfx.drawPixel(x, y, rgb888To565(red, green, blue));
-      }
-    }
+  const bool supportsWhiteMode = ha_client_area_supports_color_temp();
+  if (!supportsWhiteMode && gColorPickerMode == ColorPickerMode::WhiteTemperature) {
+    gColorPickerMode = ColorPickerMode::RgbWheel;
   }
 
-  gfx.fillCircle(gColorPickerX, gColorPickerY, 8, rgb888To565(gPickerRed, gPickerGreen, gPickerBlue));
-  gfx.drawCircle(gColorPickerX, gColorPickerY, 8, KNOB_DISPLAY_COLOR_WHITE);
-  gfx.drawCircle(gColorPickerX, gColorPickerY, 9, KNOB_DISPLAY_COLOR_BLACK);
+  if (gColorPickerMode == ColorPickerMode::RgbWheel) {
+    if (ensureColorPickerCached()) {
+      knob_display_blit_rgb565(kColorPickerBitmapX, kColorPickerBitmapY,
+                               kColorPickerBitmapSize, kColorPickerBitmapSize,
+                               gCachedColorPickerBitmap);
+    } else {
+      const int radiusSquared = kColorPickerRadius * kColorPickerRadius;
+      for (int y = kColorPickerBitmapY; y <= (kColorPickerBitmapY + (kColorPickerBitmapSize - 1)); ++y) {
+        for (int x = kColorPickerBitmapX; x <= (kColorPickerBitmapX + (kColorPickerBitmapSize - 1)); ++x) {
+          const int dx = x - kColorPickerCenterX;
+          const int dy = y - kColorPickerCenterY;
+          const int distanceSquared = (dx * dx) + (dy * dy);
+          if (distanceSquared > radiusSquared) {
+            continue;
+          }
+
+          uint8_t red = 255;
+          uint8_t green = 255;
+          uint8_t blue = 255;
+          pickerColorFromPoint(x, y, &red, &green, &blue);
+          gfx.drawPixel(x, y, rgb888To565(red, green, blue));
+        }
+      }
+    }
+
+    gfx.fillCircle(gColorPickerX, gColorPickerY, 8, rgb888To565(gPickerRed, gPickerGreen, gPickerBlue));
+    gfx.drawCircle(gColorPickerX, gColorPickerY, 8, KNOB_DISPLAY_COLOR_WHITE);
+    gfx.drawCircle(gColorPickerX, gColorPickerY, 9, KNOB_DISPLAY_COLOR_BLACK);
+  } else {
+    drawWhiteTemperatureSlider(gfx);
+  }
+
+  if (supportsWhiteMode) {
+    drawColorPickerModeButton(gfx, kColorModeToggleColorX, kColorModeToggleY,
+                              kColorModeToggleWidth, kColorModeToggleHeight,
+                              "Color", gColorPickerMode == ColorPickerMode::RgbWheel);
+    drawColorPickerModeButton(gfx, kColorModeToggleWhiteX, kColorModeToggleY,
+                              kColorModeToggleWidth, kColorModeToggleHeight,
+                              "White", gColorPickerMode == ColorPickerMode::WhiteTemperature);
+  }
 
   if (gColorConfirmVisible) {
     drawCachedTextButton(gfx, kColorPickerExitButtonX, kColorPickerActionButtonsY, CachedTextButton::ColorExit);
@@ -1024,6 +1086,12 @@ void drawAreaListScreen(Adafruit_GFX &gfx)
 bool pointInRect(uint16_t x, uint16_t y, int rx, int ry, int rw, int rh)
 {
   return x >= rx && x < (rx + rw) && y >= ry && y < (ry + rh);
+}
+
+// Returns true when a touch point falls within a rectangle expanded by a padding margin.
+bool pointInExpandedRect(uint16_t x, uint16_t y, int rx, int ry, int rw, int rh, int padding)
+{
+  return pointInRect(x, y, rx - padding, ry - padding, rw + (padding * 2), rh + (padding * 2));
 }
 
 // Returns true when a touch point falls within a circle.
@@ -1108,6 +1176,98 @@ uint16_t rgb888To565(uint8_t red, uint8_t green, uint8_t blue)
   return static_cast<uint16_t>(((red & 0xF8) << 8) | ((green & 0xFC) << 3) | (blue >> 3));
 }
 
+// Draws the in-picker mode toggle used to swap between RGB and white controls.
+void drawColorPickerModeButton(Adafruit_GFX &gfx, int x, int y, int width, int height, const char *label, bool selected)
+{
+  drawButton(gfx, x, y, width, height, label, true);
+  if (selected) {
+    gfx.fillRoundRect(x + 2, y + 2, width - 4, height - 4, 8, KNOB_DISPLAY_COLOR_CYAN);
+    gfx.drawRoundRect(x, y, width, height, 10, KNOB_DISPLAY_COLOR_CYAN);
+    gfx.setTextColor(KNOB_DISPLAY_COLOR_BLACK);
+    gfx.setTextSize(2);
+    int16_t textX1 = 0;
+    int16_t textY1 = 0;
+    uint16_t textW = 0;
+    uint16_t textH = 0;
+    gfx.getTextBounds(label, 0, 0, &textX1, &textY1, &textW, &textH);
+    const int cursorX = x + (width - static_cast<int>(textW)) / 2 - textX1;
+    const int cursorY = y + (height - static_cast<int>(textH)) / 2 - textY1;
+    gfx.setCursor(cursorX, cursorY);
+    gfx.print(label);
+  }
+}
+
+// Approximates warm-to-cool white as a simple gradient for the slider preview.
+uint16_t whiteTemperatureColor565(uint16_t kelvin, uint16_t minKelvin, uint16_t maxKelvin)
+{
+  const uint16_t safeMinKelvin = minKelvin > 0 ? minKelvin : 2200;
+  const uint16_t safeMaxKelvin = maxKelvin > safeMinKelvin ? maxKelvin : 6500;
+  const float range = static_cast<float>(safeMaxKelvin - safeMinKelvin);
+  const float position = range > 0.0f
+      ? constrain((static_cast<float>(kelvin) - safeMinKelvin) / range, 0.0f, 1.0f)
+      : 0.5f;
+
+  const uint8_t red = static_cast<uint8_t>(255.0f - (35.0f * position));
+  const uint8_t green = static_cast<uint8_t>(170.0f + (70.0f * position));
+  const uint8_t blue = static_cast<uint8_t>(72.0f + (183.0f * position));
+  return rgb888To565(red, green, blue);
+}
+
+// Converts the current kelvin selection into the slider thumb position.
+int whiteTemperatureSliderXFromKelvin(uint16_t kelvin)
+{
+  const uint16_t safeMinKelvin = gWhitePickerMinKelvin > 0 ? gWhitePickerMinKelvin : 2200;
+  const uint16_t safeMaxKelvin = gWhitePickerMaxKelvin > safeMinKelvin ? gWhitePickerMaxKelvin : 6500;
+  const float range = static_cast<float>(safeMaxKelvin - safeMinKelvin);
+  const int sliderTravel = max(1, kWhiteSliderWidth - 1);
+  const float position = range > 0.0f
+      ? constrain((static_cast<float>(kelvin) - safeMinKelvin) / range, 0.0f, 1.0f)
+      : 0.5f;
+  return kWhiteSliderX + static_cast<int>(position * sliderTravel);
+}
+
+// Converts a slider x coordinate into a kelvin value within the selected light range.
+uint16_t whiteTemperatureKelvinFromSliderX(int x)
+{
+  const int sliderTravel = max(1, kWhiteSliderWidth - 1);
+  const int clampedX = constrain(x, kWhiteSliderX, kWhiteSliderX + sliderTravel);
+  const uint16_t safeMinKelvin = gWhitePickerMinKelvin > 0 ? gWhitePickerMinKelvin : 2200;
+  const uint16_t safeMaxKelvin = gWhitePickerMaxKelvin > safeMinKelvin ? gWhitePickerMaxKelvin : 6500;
+  if (safeMaxKelvin <= safeMinKelvin) {
+    return safeMinKelvin;
+  }
+  const float position = static_cast<float>(clampedX - kWhiteSliderX) / static_cast<float>(sliderTravel);
+  return static_cast<uint16_t>(safeMinKelvin + (position * static_cast<float>(safeMaxKelvin - safeMinKelvin)) + 0.5f);
+}
+
+// Draws the warm-to-cool white slider, labels, and current preview swatch.
+void drawWhiteTemperatureSlider(Adafruit_GFX &gfx)
+{
+  const uint16_t previewColor = whiteTemperatureColor565(gWhitePickerKelvin, gWhitePickerMinKelvin, gWhitePickerMaxKelvin);
+  gfx.fillCircle(180, 104, 34, previewColor);
+  gfx.drawCircle(180, 104, 34, KNOB_DISPLAY_COLOR_WHITE);
+  drawCenteredText(gfx, String(gWhitePickerKelvin) + "K", 180, 146, 3, KNOB_DISPLAY_COLOR_WHITE);
+
+  for (int i = 0; i < kWhiteSliderWidth; ++i) {
+    const uint16_t kelvin = whiteTemperatureKelvinFromSliderX(kWhiteSliderX + i);
+    gfx.drawFastVLine(kWhiteSliderX + i, kWhiteSliderY, kWhiteSliderHeight,
+                      whiteTemperatureColor565(kelvin, gWhitePickerMinKelvin, gWhitePickerMaxKelvin));
+  }
+
+  gfx.drawRoundRect(kWhiteSliderX - 2, kWhiteSliderY - 2,
+                    kWhiteSliderWidth + 4, kWhiteSliderHeight + 4,
+                    12, KNOB_DISPLAY_COLOR_WHITE);
+  const int thumbX = whiteTemperatureSliderXFromKelvin(gWhitePickerKelvin);
+  gfx.fillCircle(thumbX, kWhiteSliderY + (kWhiteSliderHeight / 2), 12, previewColor);
+  gfx.drawCircle(thumbX, kWhiteSliderY + (kWhiteSliderHeight / 2), 12, KNOB_DISPLAY_COLOR_WHITE);
+  gfx.drawCircle(thumbX, kWhiteSliderY + (kWhiteSliderHeight / 2), 13, KNOB_DISPLAY_COLOR_BLACK);
+
+  drawCenteredText(gfx, "Warm", 92, 234, 2, 0xFD20);
+  drawCenteredText(gfx, "Cool", 268, 234, 2, 0xAEDF);
+  drawCenteredText(gfx, String(gWhitePickerMinKelvin) + "K", 92, 260, 1, KNOB_DISPLAY_COLOR_GREY);
+  drawCenteredText(gfx, String(gWhitePickerMaxKelvin) + "K", 268, 260, 1, KNOB_DISPLAY_COLOR_GREY);
+}
+
 // Converts a picker point into a saturated RGB color on the wheel.
 void pickerColorFromPoint(int x, int y, uint8_t *red, uint8_t *green, uint8_t *blue)
 {
@@ -1174,11 +1334,22 @@ void enterColorPicker()
 {
   // Start from the room's current color so the picker feels like editing, not resetting.
   HARgbColor currentColor = ha_client_area_rgb_color();
+  const HAWhiteTemperature whiteTemperature = ha_client_area_white_temperature();
   gPickerRed = currentColor.red;
   gPickerGreen = currentColor.green;
   gPickerBlue = currentColor.blue;
   gColorPickerX = 180;
   gColorPickerY = 176;
+  gWhitePickerMinKelvin = whiteTemperature.minKelvin;
+  gWhitePickerMaxKelvin = whiteTemperature.maxKelvin;
+  if (gWhitePickerMaxKelvin <= gWhitePickerMinKelvin) {
+    gWhitePickerMinKelvin = 2200;
+    gWhitePickerMaxKelvin = 6500;
+  }
+  gWhitePickerKelvin = whiteTemperature.valid
+      ? whiteTemperature.kelvin
+      : static_cast<uint16_t>((gWhitePickerMinKelvin + gWhitePickerMaxKelvin) / 2);
+  gColorPickerMode = ColorPickerMode::RgbWheel;
   gColorSelectionValid = true;
   gColorConfirmVisible = false;
   gLastColorTouchMs = millis();
@@ -1199,8 +1370,39 @@ void handleTouch()
       return;
     }
 
-    if (gColorConfirmVisible && pointInRect(x, y, kColorPickerExitButtonX, kColorPickerActionButtonsY,
-                                            kColorPickerActionButtonWidth, kColorPickerActionButtonHeight)) {
+    const bool supportsWhiteMode = ha_client_area_supports_color_temp();
+    if (supportsWhiteMode && pointInExpandedRect(x, y, kColorModeToggleColorX, kColorModeToggleY,
+                                                 kColorModeToggleWidth, kColorModeToggleHeight,
+                                                 kColorModeToggleTouchPadding)) {
+      if (!gTouchWasDown && gColorPickerMode != ColorPickerMode::RgbWheel) {
+        knob_haptics_tick();
+        gColorPickerMode = ColorPickerMode::RgbWheel;
+        gColorConfirmVisible = false;
+        gColorSelectionValid = true;
+        gLastColorTouchMs = millis();
+        requestRender();
+      }
+      gTouchWasDown = true;
+      return;
+    }
+    if (supportsWhiteMode && pointInExpandedRect(x, y, kColorModeToggleWhiteX, kColorModeToggleY,
+                                                 kColorModeToggleWidth, kColorModeToggleHeight,
+                                                 kColorModeToggleTouchPadding)) {
+      if (!gTouchWasDown && gColorPickerMode != ColorPickerMode::WhiteTemperature) {
+        knob_haptics_tick();
+        gColorPickerMode = ColorPickerMode::WhiteTemperature;
+        gColorConfirmVisible = false;
+        gColorSelectionValid = true;
+        gLastColorTouchMs = millis();
+        requestRender();
+      }
+      gTouchWasDown = true;
+      return;
+    }
+
+    if (gColorConfirmVisible && pointInExpandedRect(x, y, kColorPickerExitButtonX, kColorPickerActionButtonsY,
+                                                    kColorPickerActionButtonWidth, kColorPickerActionButtonHeight,
+                                                    kColorPickerActionButtonTouchPadding)) {
       if (!gTouchWasDown) {
         knob_haptics_tick();
         gScreenMode = ScreenMode::Main;
@@ -1211,13 +1413,19 @@ void handleTouch()
       return;
     }
 
-    if (gColorConfirmVisible && pointInRect(x, y, kColorPickerConfirmButtonX, kColorPickerActionButtonsY,
-                                            kColorPickerActionButtonWidth, kColorPickerActionButtonHeight)) {
+    if (gColorConfirmVisible && pointInExpandedRect(x, y, kColorPickerConfirmButtonX, kColorPickerActionButtonsY,
+                                                    kColorPickerActionButtonWidth, kColorPickerActionButtonHeight,
+                                                    kColorPickerActionButtonTouchPadding)) {
       if (!gTouchWasDown) {
         knob_haptics_tick();
-        if (ha_client_set_area_rgb_color(gPickerRed, gPickerGreen, gPickerBlue, currentAreaBrightnessPercent())) {
+      if (gColorPickerMode == ColorPickerMode::RgbWheel &&
+        ha_client_set_area_rgb_color(gPickerRed, gPickerGreen, gPickerBlue, currentAreaBrightnessPercent())) {
             debugPrintf("[ha] rgb confirm area=%s rgb=(%u,%u,%u)\n",
                         ha_client_selected_area_id().c_str(), gPickerRed, gPickerGreen, gPickerBlue);
+      } else if (gColorPickerMode == ColorPickerMode::WhiteTemperature &&
+             ha_client_set_area_color_temp_kelvin(gWhitePickerKelvin, currentAreaBrightnessPercent())) {
+        debugPrintf("[ha] white confirm area=%s kelvin=%u\n",
+              ha_client_selected_area_id().c_str(), gWhitePickerKelvin);
         }
         gScreenMode = ScreenMode::Main;
         gColorConfirmVisible = false;
@@ -1227,7 +1435,28 @@ void handleTouch()
       return;
     }
 
-    if (gColorConfirmVisible && y >= kColorPickerActionButtonsY) {
+    if (gColorConfirmVisible && y >= (kColorPickerActionButtonsY - kColorPickerActionButtonTouchPadding)) {
+      gTouchWasDown = true;
+      return;
+    }
+
+    if (gColorPickerMode == ColorPickerMode::WhiteTemperature) {
+      if (pointInRect(x, y,
+                      kWhiteSliderX - kWhiteSliderTouchPadding,
+                      kWhiteSliderY - kWhiteSliderTouchPadding,
+                      kWhiteSliderWidth + (kWhiteSliderTouchPadding * 2),
+                      kWhiteSliderHeight + (kWhiteSliderTouchPadding * 2))) {
+        const uint16_t nextKelvin = whiteTemperatureKelvinFromSliderX(x);
+        const bool moved = nextKelvin != gWhitePickerKelvin;
+        gWhitePickerKelvin = nextKelvin;
+        gColorSelectionValid = true;
+        gColorConfirmVisible = false;
+        gLastColorTouchMs = millis();
+        if (moved || !gTouchWasDown) {
+          requestRender();
+        }
+      }
+
       gTouchWasDown = true;
       return;
     }
@@ -1259,7 +1488,7 @@ void handleTouch()
   gTouchWasDown = true;
 
   if (gScreenMode == ScreenMode::Main) {
-    if (pointInCircle(x, y, 112, 266, 30)) {
+    if (pointInCircle(x, y, 112, 266, 30 + kMainScreenButtonTouchPadding)) {
       if (ha_client_area_count() == 0) {
         return;
       }
@@ -1273,7 +1502,7 @@ void handleTouch()
       requestRender();
       return;
     }
-    if (pointInCircle(x, y, 180, 266, 30)) {
+    if (pointInCircle(x, y, 180, 266, 30 + kMainScreenButtonTouchPadding)) {
       if (ha_client_area_supports_color()) {
         knob_haptics_tick();
         enterColorPicker();
@@ -1281,7 +1510,7 @@ void handleTouch()
       }
       return;
     }
-    if (pointInCircle(x, y, 248, 266, 30)) {
+    if (pointInCircle(x, y, 248, 266, 30 + kMainScreenButtonTouchPadding)) {
       if (ha_client_area_supports_color_temp()) {
         knob_haptics_tick();
         const int candleBrightness = max(20, currentAreaBrightnessPercent());
@@ -1295,7 +1524,8 @@ void handleTouch()
       }
       return;
     }
-    if (pointInCircle(x, y, 180, 76, 30)) {
+    if (pointInCircle(x, y, kPowerButtonCenterX, kPowerButtonCenterY,
+                      kPowerButtonRadius + kMainScreenButtonTouchPadding)) {
       if (ha_client_area_count() == 0) {
         return;
       }
@@ -1455,6 +1685,8 @@ void setup() {
     return;
   }
 
+  touch_init();
+
   if (!knob_haptics_begin()) {
     debugPrintln("Haptics init failed");
     debugPrintln(knob_haptics_last_error());
@@ -1463,7 +1695,6 @@ void setup() {
   }
 
   ha_client_begin();
-  touch_init();
 
   xTaskCreate(encoderTask, "encoderTask", 4096, nullptr, 2, nullptr);
   requestRender();

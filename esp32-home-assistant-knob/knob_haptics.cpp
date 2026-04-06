@@ -58,6 +58,13 @@ bool busHasDevice()
     return Wire.endTransmission() == 0;
 }
 
+bool triggerEffect()
+{
+    return writeRegister(REG_WAVESEQ1, kDetentEffect) &&
+           writeRegister(REG_WAVESEQ2, 0x00) &&
+           writeRegister(REG_GO, 0x01);
+}
+
 bool initDrv2605()
 {
     const int status = readRegister(REG_STATUS);
@@ -141,7 +148,9 @@ bool knob_haptics_begin()
 void knob_haptics_tick()
 {
     if (!gReady) {
-        return;
+        if (!knob_haptics_begin()) {
+            return;
+        }
     }
 
     const unsigned long now = millis();
@@ -150,9 +159,15 @@ void knob_haptics_tick()
     }
     gLastTickAtMs = now;
 
-    writeRegister(REG_WAVESEQ1, kDetentEffect);
-    writeRegister(REG_WAVESEQ2, 0x00);
-    writeRegister(REG_GO, 0x01);
+    if (triggerEffect()) {
+        return;
+    }
+
+    gReady = false;
+    gLastError = "DRV2605 write failed";
+    if (knob_haptics_begin()) {
+        (void)triggerEffect();
+    }
 }
 
 const char *knob_haptics_last_error()
