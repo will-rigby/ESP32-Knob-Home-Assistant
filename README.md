@@ -67,6 +67,7 @@ The whole UI is intentionally lightweight and Arduino-first rather than LVGL-bas
 - smooth outer arc showing brightness around the display edge
 - area name auto-sized to fit the layout
 - temperature display with color-coded temperature text
+- compact battery indicator under the RGB button, based on the board ADC example's GPIO1 battery divider
 - paged area list with touch selection
 - full-screen RGB picker with confirm flow
 - candle mode button

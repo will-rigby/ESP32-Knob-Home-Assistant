@@ -59,6 +59,12 @@ void updateLightFromState(HALightState &light, JsonObjectConst state);
 void updateTemperatureFromState(const String &entityId, JsonObjectConst state);
 void beginLocalOverrideWindow();
 
+enum class LightTargetCapability {
+    Any,
+    Color,
+    ColorTemp,
+};
+
 // Converts Home Assistant mired values into kelvin for a consistent UI model.
 uint16_t miredsToKelvin(int mireds)
 {
@@ -133,6 +139,32 @@ uint16_t readCurrentColorTempKelvin(JsonObjectConst attributes)
         return miredsToKelvin(attributes["color_temp"].as<int>());
     }
     return 0;
+}
+
+// Appends matching light entity ids to a service target so color operations only affect supported lights.
+size_t appendTargetLightEntityIds(JsonObject target, LightTargetCapability capability)
+{
+    JsonArray entityIds = target["entity_id"].to<JsonArray>();
+    size_t addedCount = 0;
+
+    for (size_t i = 0; i < gLightCount; ++i) {
+        const HALightState &light = gLights[i];
+        if (!light.valid || !light.isAvailable) {
+            continue;
+        }
+
+        const bool matchesCapability = capability == LightTargetCapability::Any ||
+            (capability == LightTargetCapability::Color && light.supportsColor) ||
+            (capability == LightTargetCapability::ColorTemp && light.supportsColorTemp);
+        if (!matchesCapability) {
+            continue;
+        }
+
+        entityIds.add(light.entityId);
+        ++addedCount;
+    }
+
+    return addedCount;
 }
 
 // Returns true when a config value still contains its placeholder text.
@@ -1466,8 +1498,9 @@ bool ha_client_set_area_candle_mode(int brightnessPercent)
     doc["domain"] = "light";
     doc["service"] = "turn_on";
     JsonObject target = doc["target"].to<JsonObject>();
-    JsonArray areas = target["area_id"].to<JsonArray>();
-    areas.add(gAreas[gSelectedAreaIndex].areaId);
+    if (appendTargetLightEntityIds(target, LightTargetCapability::ColorTemp) == 0) {
+        return false;
+    }
     JsonObject serviceData = doc["service_data"].to<JsonObject>();
     serviceData["brightness_pct"] = clampedBrightness;
     serviceData["color_temp_kelvin"] = 2000;
@@ -1475,11 +1508,12 @@ bool ha_client_set_area_candle_mode(int brightnessPercent)
     beginLocalOverrideWindow();
 
     for (size_t i = 0; i < gLightCount; ++i) {
+        if (!gLights[i].supportsColorTemp) {
+            continue;
+        }
         gLights[i].brightnessPercent = clampedBrightness;
         gLights[i].isOn = true;
-        gLights[i].red = 255;
-        gLights[i].green = 191;
-        gLights[i].blue = 64;
+        gLights[i].colorTempKelvin = clampKelvinToRange(2000, gLights[i].minColorTempKelvin, gLights[i].maxColorTempKelvin);
     }
     gStatus = "Candle mode";
     return true;
@@ -1500,8 +1534,9 @@ bool ha_client_set_area_rgb_color(uint8_t red, uint8_t green, uint8_t blue, int 
     doc["domain"] = "light";
     doc["service"] = "turn_on";
     JsonObject target = doc["target"].to<JsonObject>();
-    JsonArray areas = target["area_id"].to<JsonArray>();
-    areas.add(gAreas[gSelectedAreaIndex].areaId);
+    if (appendTargetLightEntityIds(target, LightTargetCapability::Color) == 0) {
+        return false;
+    }
     JsonObject serviceData = doc["service_data"].to<JsonObject>();
     serviceData["brightness_pct"] = clampedBrightness;
     JsonArray rgbColor = serviceData["rgb_color"].to<JsonArray>();
@@ -1512,9 +1547,9 @@ bool ha_client_set_area_rgb_color(uint8_t red, uint8_t green, uint8_t blue, int 
     beginLocalOverrideWindow();
 
     for (size_t i = 0; i < gLightCount; ++i) {
-        gLights[i].brightnessPercent = clampedBrightness;
-        gLights[i].isOn = true;
         if (gLights[i].supportsColor) {
+            gLights[i].brightnessPercent = clampedBrightness;
+            gLights[i].isOn = true;
             gLights[i].red = red;
             gLights[i].green = green;
             gLights[i].blue = blue;
@@ -1543,8 +1578,9 @@ bool ha_client_set_area_color_temp_kelvin(uint16_t kelvin, int brightnessPercent
     doc["domain"] = "light";
     doc["service"] = "turn_on";
     JsonObject target = doc["target"].to<JsonObject>();
-    JsonArray areas = target["area_id"].to<JsonArray>();
-    areas.add(gAreas[gSelectedAreaIndex].areaId);
+    if (appendTargetLightEntityIds(target, LightTargetCapability::ColorTemp) == 0) {
+        return false;
+    }
     JsonObject serviceData = doc["service_data"].to<JsonObject>();
     serviceData["brightness_pct"] = clampedBrightness;
     serviceData["color_temp_kelvin"] = clampedKelvin;
@@ -1552,9 +1588,9 @@ bool ha_client_set_area_color_temp_kelvin(uint16_t kelvin, int brightnessPercent
     beginLocalOverrideWindow();
 
     for (size_t i = 0; i < gLightCount; ++i) {
-        gLights[i].brightnessPercent = clampedBrightness;
-        gLights[i].isOn = true;
         if (gLights[i].supportsColorTemp) {
+            gLights[i].brightnessPercent = clampedBrightness;
+            gLights[i].isOn = true;
             const uint16_t lightMinKelvin = gLights[i].minColorTempKelvin != 0 ? gLights[i].minColorTempKelvin : minKelvin;
             const uint16_t lightMaxKelvin = gLights[i].maxColorTempKelvin != 0 ? gLights[i].maxColorTempKelvin : maxKelvin;
             gLights[i].colorTempKelvin = clampKelvinToRange(clampedKelvin, lightMinKelvin, lightMaxKelvin);

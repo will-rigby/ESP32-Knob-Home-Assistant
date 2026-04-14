@@ -16,6 +16,7 @@ namespace {
 
 constexpr uint8_t kEncoderPinA = 8;
 constexpr uint8_t kEncoderPinB = 7;
+constexpr uint8_t kBatterySensePin = 1;
 constexpr size_t kFallbackLightCount = 4;
 constexpr int kDialSteps = 30;
 constexpr int kEepromSize = 64;
@@ -87,6 +88,8 @@ knob_handle_t gKnob = nullptr;
 TaskHandle_t gRenderTaskHandle = nullptr;
 size_t gSelectedLight = 0;
 int gLastReportedBrightness = -1;
+int gLastRenderedBatteryPercent = -1;
+bool gLastRenderedBatteryCharging = false;
 bool gLastRenderedAreaOn = false;
 bool gLastRenderedHasTemperature = false;
 float gLastRenderedTemperature = NAN;
@@ -113,7 +116,14 @@ uint8_t gPickerBlue = 0;
 uint16_t gWhitePickerKelvin = 4000;
 uint16_t gWhitePickerMinKelvin = 2200;
 uint16_t gWhitePickerMaxKelvin = 6500;
+HARgbColor gOriginalPickerColor = {255, 192, 0, false};
+HAWhiteTemperature gOriginalWhiteTemperature = {0, 2200, 6500, false};
+bool gPickerRgbPreviewChanged = false;
+bool gPickerWhitePreviewChanged = false;
 unsigned long gLastColorTouchMs = 0;
+unsigned long gLastBatterySampleMs = 0;
+float gBatteryVoltage = 0.0f;
+int gBatteryPercent = -1;
 
 constexpr EventBits_t kEventLeft = 1 << 0;
 constexpr EventBits_t kEventRight = 1 << 1;
@@ -152,6 +162,10 @@ constexpr int kWhiteSliderHeight = 20;
 constexpr int kWhiteSliderTouchPadding = 18;
 constexpr int kColorPickerActionButtonTouchPadding = 16;
 constexpr int kMainScreenButtonTouchPadding = 8;
+constexpr unsigned long kBatterySampleIntervalMs = 5000;
+constexpr float kBatteryMinVoltage = 3.20f;
+constexpr float kBatteryMaxVoltage = 4.20f;
+constexpr float kBatteryChargingThresholdVoltage = 4.20f;
 
 ArcSpanRow *gCachedArcRows[kDialSteps] = {};
 uint16_t *gCachedColorPickerBitmap = nullptr;
@@ -210,6 +224,8 @@ void drawOuterArc(Adafruit_GFX &gfx, int step);
 void drawMainScreen(Adafruit_GFX &gfx);
 void drawAreaListScreen(Adafruit_GFX &gfx);
 void drawColorPickerScreen(Adafruit_GFX &gfx);
+void drawBatteryIndicator(Adafruit_GFX &gfx, int centerX, int topY, int percent);
+void drawChargingBolt(Adafruit_GFX &gfx, int x, int y, uint16_t color);
 void drawIconButtonCircle(Adafruit_GFX &gfx, int cx, int cy, int radius, bool enabled, bool filled = false);
 void drawHouseIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
 void drawCandleIcon(Adafruit_GFX &gfx, int cx, int cy, uint16_t color);
@@ -237,13 +253,52 @@ uint16_t whiteTemperatureColor565(uint16_t kelvin, uint16_t minKelvin, uint16_t 
 uint16_t whiteTemperatureKelvinFromSliderX(int x);
 int whiteTemperatureSliderXFromKelvin(uint16_t kelvin);
 bool clampPointToColorWheel(uint16_t *x, uint16_t *y);
+bool previewCurrentColorPickerSelection();
+void restoreOriginalColorPickerSelection();
 void enterColorPicker();
 void handleTouch();
+void initBatteryMonitor();
+void updateBatteryState();
 void loadSelectedAreaFromEeprom();
 void saveSelectedAreaToEeprom();
 void applySelectedAreaIfAvailable();
 int currentAreaBrightnessStep();
 int stepToBrightnessPercent(int step);
+
+// Converts the measured battery voltage into a simple Li-ion percentage estimate.
+int batteryPercentFromVoltage(float voltage)
+{
+  const float normalized = constrain((voltage - kBatteryMinVoltage) / (kBatteryMaxVoltage - kBatteryMinVoltage), 0.0f, 1.0f);
+  return static_cast<int>((normalized * 100.0f) + 0.5f);
+}
+
+// Configures the battery-sense ADC path using the same assumptions as the board ADC example.
+void initBatteryMonitor()
+{
+  analogReadResolution(12);
+  analogSetPinAttenuation(kBatterySensePin, ADC_11db);
+  updateBatteryState();
+}
+
+// Samples the battery divider on GPIO1 and caches both voltage and percentage.
+void updateBatteryState()
+{
+  const unsigned long now = millis();
+  if (gBatteryPercent >= 0 && (now - gLastBatterySampleMs) < kBatterySampleIntervalMs) {
+    return;
+  }
+
+  long millivoltsSum = 0;
+  constexpr int kBatterySampleCount = 8;
+  for (int i = 0; i < kBatterySampleCount; ++i) {
+    millivoltsSum += analogReadMilliVolts(kBatterySensePin);
+  }
+
+  const float sensedMillivolts = static_cast<float>(millivoltsSum) / static_cast<float>(kBatterySampleCount);
+  gBatteryVoltage = (sensedMillivolts * 2.0f) / 1000.0f;
+  gBatteryPercent = batteryPercentFromVoltage(gBatteryVoltage);
+  gLastBatterySampleMs = now;
+}
 
 // Returns the active light count, preferring Home Assistant state over local fallback data.
 size_t activeLightCount()
@@ -984,9 +1039,67 @@ void drawMainScreen(Adafruit_GFX &gfx)
 
   drawCachedIconButton(gfx, 180, 266,
                        ha_client_area_supports_color() ? CachedIconButton::ColorEnabled : CachedIconButton::ColorDisabled);
+  drawBatteryIndicator(gfx, 180, 298, gBatteryPercent);
 
   drawCachedIconButton(gfx, 248, 266,
                        ha_client_area_supports_color_temp() ? CachedIconButton::CandleEnabled : CachedIconButton::CandleDisabled);
+}
+
+// Draws a compact battery icon and percentage label under the RGB button.
+void drawBatteryIndicator(Adafruit_GFX &gfx, int centerX, int topY, int percent)
+{
+  if (percent < 0) {
+    return;
+  }
+
+  const int clampedPercent = constrain(percent, 0, 100);
+  const int bodyWidth = 24;
+  const int bodyHeight = 10;
+  const int tipWidth = 3;
+  const int x = centerX - (bodyWidth / 2);
+  const int fillWidth = map(clampedPercent, 0, 100, 0, bodyWidth - 4);
+  const bool charging = gBatteryVoltage > kBatteryChargingThresholdVoltage;
+  const uint16_t outlineColor = clampedPercent > 20 ? KNOB_DISPLAY_COLOR_WHITE : 0xF980;
+  const uint16_t fillColor = clampedPercent > 50 ? 0x3666 : (clampedPercent > 20 ? 0xFD20 : 0xF980);
+  const uint16_t textColor = charging ? 0x3666 : KNOB_DISPLAY_COLOR_WHITE;
+
+  gfx.drawRoundRect(x, topY, bodyWidth, bodyHeight, 3, outlineColor);
+  gfx.fillRect(x + bodyWidth, topY + 3, tipWidth, bodyHeight - 6, outlineColor);
+  if (fillWidth > 0) {
+    gfx.fillRoundRect(x + 2, topY + 2, fillWidth, bodyHeight - 4, 2, fillColor);
+  }
+
+  const String batteryText = String(gBatteryVoltage, 1) + "V";
+  if (charging) {
+    int16_t textX1 = 0;
+    int16_t textY1 = 0;
+    uint16_t textW = 0;
+    uint16_t textH = 0;
+    gfx.setTextSize(1);
+    gfx.getTextBounds(batteryText, 0, 0, &textX1, &textY1, &textW, &textH);
+    const int groupWidth = 8 + 3 + static_cast<int>(textW);
+    const int groupStartX = centerX - (groupWidth / 2);
+    drawChargingBolt(gfx, groupStartX, topY + 14, textColor);
+    gfx.setTextColor(textColor);
+    const int textCursorX = groupStartX + 11 - textX1;
+    const int textCursorY = topY + 21 - textY1;
+    gfx.setCursor(textCursorX, textCursorY);
+    gfx.print(batteryText);
+    return;
+  }
+
+  drawCenteredText(gfx, batteryText, centerX, topY + 21, 1, textColor);
+}
+
+// Draws a compact lightning bolt used to indicate active charging.
+void drawChargingBolt(Adafruit_GFX &gfx, int x, int y, uint16_t color)
+{
+  gfx.drawLine(x + 4, y, x + 1, y + 5, color);
+  gfx.drawLine(x + 1, y + 5, x + 4, y + 5, color);
+  gfx.drawLine(x + 4, y + 5, x + 2, y + 10, color);
+  gfx.drawLine(x + 2, y + 10, x + 7, y + 4, color);
+  gfx.drawLine(x + 7, y + 4, x + 4, y + 4, color);
+  gfx.drawLine(x + 4, y + 4, x + 6, y, color);
 }
 
 // Draws the full-screen RGB picker and its transient action buttons.
@@ -1329,12 +1442,60 @@ bool clampPointToColorWheel(uint16_t *x, uint16_t *y)
   return true;
 }
 
+// Sends the current picker selection immediately so the light previews live while dragging.
+bool previewCurrentColorPickerSelection()
+{
+  if (gColorPickerMode == ColorPickerMode::RgbWheel) {
+    if (!ha_client_set_area_rgb_color(gPickerRed, gPickerGreen, gPickerBlue, -1)) {
+      return false;
+    }
+    gPickerRgbPreviewChanged = true;
+    debugPrintf("[ha] rgb preview area=%s rgb=(%u,%u,%u)\n",
+                ha_client_selected_area_id().c_str(), gPickerRed, gPickerGreen, gPickerBlue);
+    return true;
+  }
+
+  if (!ha_client_set_area_color_temp_kelvin(gWhitePickerKelvin, -1)) {
+    return false;
+  }
+  gPickerWhitePreviewChanged = true;
+  debugPrintf("[ha] white preview area=%s kelvin=%u\n",
+              ha_client_selected_area_id().c_str(), gWhitePickerKelvin);
+  return true;
+}
+
+// Restores the original light state when the picker is cancelled after live previewing.
+void restoreOriginalColorPickerSelection()
+{
+  if (gPickerRgbPreviewChanged && gOriginalPickerColor.valid) {
+    if (ha_client_set_area_rgb_color(gOriginalPickerColor.red, gOriginalPickerColor.green, gOriginalPickerColor.blue, -1)) {
+      debugPrintf("[ha] rgb restore area=%s rgb=(%u,%u,%u)\n",
+                  ha_client_selected_area_id().c_str(),
+                  gOriginalPickerColor.red, gOriginalPickerColor.green, gOriginalPickerColor.blue);
+    }
+  }
+
+  if (gPickerWhitePreviewChanged && gOriginalWhiteTemperature.valid) {
+    if (ha_client_set_area_color_temp_kelvin(gOriginalWhiteTemperature.kelvin, -1)) {
+      debugPrintf("[ha] white restore area=%s kelvin=%u\n",
+                  ha_client_selected_area_id().c_str(), gOriginalWhiteTemperature.kelvin);
+    }
+  }
+
+  gPickerRgbPreviewChanged = false;
+  gPickerWhitePreviewChanged = false;
+}
+
 // Enters color-picker mode seeded from the room's current HA color.
 void enterColorPicker()
 {
   // Start from the room's current color so the picker feels like editing, not resetting.
   HARgbColor currentColor = ha_client_area_rgb_color();
   const HAWhiteTemperature whiteTemperature = ha_client_area_white_temperature();
+  gOriginalPickerColor = currentColor;
+  gOriginalWhiteTemperature = whiteTemperature;
+  gPickerRgbPreviewChanged = false;
+  gPickerWhitePreviewChanged = false;
   gPickerRed = currentColor.red;
   gPickerGreen = currentColor.green;
   gPickerBlue = currentColor.blue;
@@ -1405,6 +1566,7 @@ void handleTouch()
                                                     kColorPickerActionButtonTouchPadding)) {
       if (!gTouchWasDown) {
         knob_haptics_tick();
+        restoreOriginalColorPickerSelection();
         gScreenMode = ScreenMode::Main;
         gColorConfirmVisible = false;
         requestRender();
@@ -1418,15 +1580,8 @@ void handleTouch()
                                                     kColorPickerActionButtonTouchPadding)) {
       if (!gTouchWasDown) {
         knob_haptics_tick();
-      if (gColorPickerMode == ColorPickerMode::RgbWheel &&
-        ha_client_set_area_rgb_color(gPickerRed, gPickerGreen, gPickerBlue, currentAreaBrightnessPercent())) {
-            debugPrintf("[ha] rgb confirm area=%s rgb=(%u,%u,%u)\n",
-                        ha_client_selected_area_id().c_str(), gPickerRed, gPickerGreen, gPickerBlue);
-      } else if (gColorPickerMode == ColorPickerMode::WhiteTemperature &&
-             ha_client_set_area_color_temp_kelvin(gWhitePickerKelvin, currentAreaBrightnessPercent())) {
-        debugPrintf("[ha] white confirm area=%s kelvin=%u\n",
-              ha_client_selected_area_id().c_str(), gWhitePickerKelvin);
-        }
+        gPickerRgbPreviewChanged = false;
+        gPickerWhitePreviewChanged = false;
         gScreenMode = ScreenMode::Main;
         gColorConfirmVisible = false;
         requestRender();
@@ -1452,6 +1607,9 @@ void handleTouch()
         gColorSelectionValid = true;
         gColorConfirmVisible = false;
         gLastColorTouchMs = millis();
+        if (moved) {
+          (void)previewCurrentColorPickerSelection();
+        }
         if (moved || !gTouchWasDown) {
           requestRender();
         }
@@ -1469,6 +1627,9 @@ void handleTouch()
       gColorSelectionValid = true;
       gColorConfirmVisible = false;
       gLastColorTouchMs = millis();
+      if (moved) {
+        (void)previewCurrentColorPickerSelection();
+      }
       if (moved || !gTouchWasDown) {
         requestRender();
       }
@@ -1694,6 +1855,7 @@ void setup() {
     debugPrintln("Haptics ready");
   }
 
+  initBatteryMonitor();
   ha_client_begin();
 
   xTaskCreate(encoderTask, "encoderTask", 4096, nullptr, 2, nullptr);
@@ -1703,6 +1865,7 @@ void setup() {
 // Runs HA/network updates, deferred display init, touch handling, and render invalidation.
 void loop() {
   ha_client_loop();
+  updateBatteryState();
   if (!gDisplayInitAttempted && WiFi.status() == WL_CONNECTED) {
     gDisplayInitAttempted = true;
     if (!knob_display_begin()) {
@@ -1717,6 +1880,8 @@ void loop() {
   const size_t currentHaLightCount = ha_client_light_count();
   const size_t currentHaAreaCount = ha_client_area_count();
   const int currentBrightness = currentAreaBrightnessPercent();
+  const int currentBatteryPercent = gBatteryPercent;
+  const bool currentBatteryCharging = gBatteryVoltage > kBatteryChargingThresholdVoltage;
   const bool currentAreaOn = currentAreaIsOn();
   const bool currentHasTemperature = currentAreaHasTemperature();
   const float currentTemperature = currentAreaTemperature();
@@ -1735,6 +1900,14 @@ void loop() {
   if (status != gLastHaStatus || currentHaLightCount != gLastHaLightCount) {
     gLastHaStatus = status;
     gLastHaLightCount = currentHaLightCount;
+    needsRender = true;
+  }
+  if (currentBatteryPercent != gLastRenderedBatteryPercent) {
+    gLastRenderedBatteryPercent = currentBatteryPercent;
+    needsRender = true;
+  }
+  if (currentBatteryCharging != gLastRenderedBatteryCharging) {
+    gLastRenderedBatteryCharging = currentBatteryCharging;
     needsRender = true;
   }
   if (currentBrightness != gLastReportedBrightness ||
